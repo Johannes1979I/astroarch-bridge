@@ -58,6 +58,8 @@ class StateManager:
         # client finds them in the snapshot instead of losing them: in the
         # field the tablet is often asleep exactly when the alert fires.
         self._notifications: list[dict] = []  # cap 50
+        # anti-valanga messaggi INDI: (device, testo) -> (ts primo invio, ripetuti)
+        self._msg_seen: dict[tuple[str, str], tuple[float, int]] = {}
         self._phd2_live: dict[str, Any] = {}
         self._connections = ConnectionsView()
         self._last_frame_meta: dict[str, Any] = {}
@@ -211,8 +213,12 @@ class StateManager:
         # NB: il nome arriva da Ekos (Ekos.Guide.camera), non da euristiche sui
         # nomi — camere come la ToupTek GPCMOS02000KMA non contengono "guide".
         try:
-            from .ekos_dbus import guide_camera
+            from .ekos_dbus import capture_camera, guide_camera
             gcam = await guide_camera()
+            # 01/12/2026: NON elaboriamo qui le pose della camera principale
+            # quando Ekos la usa anche come camera di guida: elaborare i BLOB
+            # da 52 MB nel bridge ha coinciso con una posa mai arrivata a
+            # KStars. Le pose salvate arrivano all'app dal disco (FitsWatcher).
             if gcam and device.strip() == gcam.strip():
                 self._last_blob_ts = time.monotonic()
                 # conserva il RAW (nessun costo di elaborazione): serve alla
@@ -321,6 +327,22 @@ class StateManager:
             "timestamp": ev.payload.get("timestamp", ""),
             "ts": time.time(),
         }
+        # Anti-valanga: lo stesso messaggio dallo stesso device entro 30 s non
+        # viene ripetuto all'app (un driver con la seriale morta ne manda
+        # diversi al secondo e seppellisce gli errori veri). Al primo invio
+        # dopo la finestra si dice quante volte e' stato ripetuto.
+        key = (msg.get("device", ""), msg.get("message", ""))
+        now = msg.get("ts") or time.time()
+        seen = self._msg_seen.get(key)
+        if seen is not None and now - seen[0] < 30.0:
+            self._msg_seen[key] = (seen[0], seen[1] + 1)
+            return
+        if seen is not None and seen[1] > 0:
+            msg["message"] = f'{msg["message"]} (ripetuto {seen[1]} volte)'
+        self._msg_seen[key] = (now, 0)
+        if len(self._msg_seen) > 500:
+            cutoff = now - 300.0
+            self._msg_seen = {k: v for k, v in self._msg_seen.items() if v[0] > cutoff}
         async with self._lock:
             self._messages.append(msg)
             if len(self._messages) > 100:
