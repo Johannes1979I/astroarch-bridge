@@ -141,6 +141,15 @@ def create_app() -> FastAPI:
         on_notification=state.handle_notification,
     )
 
+    # Sorveglia l'output di KStars: se una posa NON viene salvata su disco
+    # l'app riceve un avviso rosso (01/12/2026: 12 pose perse in silenzio).
+    from .kstars_watch import KStarsLogWatcher
+    kstars_watch = KStarsLogWatcher(on_alert=state.handle_notification)
+
+    # Sblocca Ekos se resta fermo sul dither (difetto KStars, 03/12/2026).
+    from .dither_guard import DitherGuard
+    dither_guard = DitherGuard(on_alert=state.handle_notification)
+
     watcher = FitsWatcher(
         images_dir=settings.images_dir,
         on_result=_on_frame,
@@ -157,12 +166,17 @@ def create_app() -> FastAPI:
         if settings.phd2_enabled:
             await phd2.start()
         await watcher.start()
+        await kstars_watch.start()
+        if settings.phd2_enabled:
+            await dither_guard.start()
         if settings.notify_udp_enabled:
             await notify_listener.start()
         try:
             yield
         finally:
             log.info("astroarch-bridge shutting down")
+            await dither_guard.stop()
+            await kstars_watch.stop()
             await notify_listener.stop()
             await watcher.stop()
             if settings.phd2_enabled:

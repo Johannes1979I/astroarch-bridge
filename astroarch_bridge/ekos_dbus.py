@@ -77,3 +77,33 @@ async def guide_camera(force: bool = False) -> str | None:
         _cache_value = out.strip() if (rc == 0 and out.strip()) else None
         _cache_ts = time.monotonic()
         return _cache_value
+
+
+# --- Camera del modulo Capture -----------------------------------------------
+# Serve a riconoscere la configurazione "un solo treno ottico": se il modulo
+# Guide usa la STESSA camera del Capture, quella e' la camera principale e non
+# una camera di guida dedicata, quindi i suoi frame vanno mostrati nell'app.
+_EKOS_CAPTURE_PATH = "/KStars/Ekos/Capture"
+_EKOS_CAPTURE_IFACE = "org.kde.kstars.Ekos.Capture"
+_cap_cache_value: str | None = None
+_cap_cache_ts: float = 0.0
+_cap_lock = asyncio.Lock()
+
+
+async def capture_camera(force: bool = False) -> str | None:
+    """Nome della camera del modulo Capture di Ekos (None se non nota)."""
+    global _cap_cache_value, _cap_cache_ts
+    now = time.monotonic()
+    if not force and (now - _cap_cache_ts) < _CACHE_TTL:
+        return _cap_cache_value
+    async with _cap_lock:
+        now = time.monotonic()
+        if not force and (now - _cap_cache_ts) < _CACHE_TTL:
+            return _cap_cache_value
+        rc, out = await _qdbus(_EKOS_SERVICE, _EKOS_CAPTURE_PATH,
+                               f"{_EKOS_CAPTURE_IFACE}.camera")
+        if rc != 0 and out == KSTARS_NOT_RUNNING:
+            return None
+        _cap_cache_value = out.strip() if (rc == 0 and out.strip()) else None
+        _cap_cache_ts = time.monotonic()
+        return _cap_cache_value
