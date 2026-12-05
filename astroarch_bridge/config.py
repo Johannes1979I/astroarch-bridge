@@ -70,6 +70,11 @@ class Settings(BaseSettings):
     notify_udp_enabled: bool = Field(default=True)
     # Meteo di zona da Open-Meteo (umidità, punto di rugiada, avviso condensa)
     weather_online_enabled: bool = Field(default=True)
+    # Margine temperatura - rugiada (°C) sotto il quale scatta l'allarme condensa
+    dew_alert_margin: float = Field(default=2.0, ge=0.0, le=10.0)
+    # Su allarme condensa: ferma le pose, parcheggia, chiude il tetto.
+    # Spento per default: va acceso solo dove è voluto (ASTROARCH_DEW_SAFETY_ENABLED=true)
+    dew_safety_enabled: bool = Field(default=False)
     notify_udp_host: str = Field(default="127.0.0.1")
     notify_udp_port: int = Field(default=5005, ge=1, le=65535)
 

@@ -123,7 +123,10 @@ async def weather_online(refresh: bool = False,
     if bridge.weather is None:
         return {"source": "open-meteo", "available": False,
                 "error": "meteo online disattivato"}
-    return await bridge.weather.current(force=refresh)
+    data = await bridge.weather.current(force=refresh)
+    return {**data, "dew_flag": bridge.weather.dew_flag(data),
+            "alert_margin": bridge.weather.alert_margin,
+            "safety_enabled": bridge.weather.safety_enabled}
 
 
 @router.post("/dome/shutter")

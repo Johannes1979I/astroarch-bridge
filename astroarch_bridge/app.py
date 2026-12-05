@@ -33,7 +33,7 @@ from .notify.listener import UdpNotifyListener
 from .routes import (
     align, camera, capture_ekos, eclipse, files, filter_wheel, focuser,
     focuser_ekos, guide, indi_panel, mount, notify, observation, observatory,
-    scheduler, setup, skymap, system,
+    scheduler, setup, skymap, system, weather_watcher,
 )
 from .state import StateManager
 from .webui import mount_web_ui
@@ -153,8 +153,15 @@ def create_app() -> FastAPI:
     # Meteo di zona (Open-Meteo): umidità e punto di rugiada per chi non ha
     # un sensore; la posizione arriva da GEOGRAPHIC_COORD dei driver INDI.
     from .weather_online import WeatherOnline, location_from_state
-    weather = WeatherOnline(get_location=lambda: location_from_state(state),
-                            on_alert=state.handle_notification)
+    from .dew_safety import DewSafety
+    dew_safety = DewSafety(state=state, indi=indi, phd2=phd2,
+                           on_alert=state.handle_notification)
+    weather = WeatherOnline(
+        get_location=lambda: location_from_state(state),
+        on_alert=state.handle_notification,
+        on_dew_alert=dew_safety.trigger if settings.dew_safety_enabled else None,
+        alert_margin=settings.dew_alert_margin,
+    )
     bridge.weather = weather if settings.weather_online_enabled else None
 
     watcher = FitsWatcher(
@@ -230,7 +237,8 @@ def create_app() -> FastAPI:
               filter_wheel.router, guide.router, notify.router,
               observatory.router, files.router, align.router,
               scheduler.router, setup.router, capture_ekos.router,
-              observation.router, skymap.router, eclipse.router):
+              observation.router, skymap.router, eclipse.router,
+              weather_watcher.router):
         app.include_router(r)
 
     # WebSocket endpoints
