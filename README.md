@@ -186,7 +186,7 @@ notify/    push, recent   (offline alerts from external tools)
 observation/  run, status, abort   (full pre-flight orchestrator)
 files/     recent, preview, delete, disk_usage
 indi/      devices/{dev}/properties, refresh, connect, disconnect
-observatory/  status, dome/shutter, dust_cap, flat_panel
+observatory/  status, weather_online, dome/shutter, dust_cap, flat_panel
 scheduler/  weather_safe, sky_state, jobs
 setup/     profiles, active_drivers
 ```

@@ -68,6 +68,8 @@ class Settings(BaseSettings):
     # port is exposed to the network unless explicitly asked for. To receive
     # from other machines on the LAN, set 0.0.0.0.
     notify_udp_enabled: bool = Field(default=True)
+    # Meteo di zona da Open-Meteo (umidità, punto di rugiada, avviso condensa)
+    weather_online_enabled: bool = Field(default=True)
     notify_udp_host: str = Field(default="127.0.0.1")
     notify_udp_port: int = Field(default=5005, ge=1, le=65535)
 

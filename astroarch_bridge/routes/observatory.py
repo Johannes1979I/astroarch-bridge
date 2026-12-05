@@ -4,7 +4,7 @@ Espone qualsiasi device con DOME_*, WEATHER_*, FLAT_LIGHT_*.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Body, Depends
+from fastapi import APIRouter, Body, Depends, HTTPException
 
 from ..auth import require_token
 from ..deps import Bridge, get_bridge
@@ -111,6 +111,19 @@ async def status(bridge: Bridge = Depends(get_bridge)) -> dict:
                 out["candidates"]["flat_panel"].append({"device": dev, "connected": is_conn})
 
     return out
+
+
+@router.get("/weather_online")
+async def weather_online(refresh: bool = False,
+                         bridge: Bridge = Depends(get_bridge)) -> dict:
+    """Meteo di zona da Open-Meteo: umidità, punto di rugiada, rischio condensa.
+
+    Stima, non misura locale. `refresh=true` ignora la cache di 10 minuti.
+    """
+    if bridge.weather is None:
+        return {"source": "open-meteo", "available": False,
+                "error": "meteo online disattivato"}
+    return await bridge.weather.current(force=refresh)
 
 
 @router.post("/dome/shutter")
