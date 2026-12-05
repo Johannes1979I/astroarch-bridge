@@ -28,7 +28,8 @@ log = logging.getLogger(__name__)
 
 API_URL = "https://api.open-meteo.com/v1/forecast"
 CURRENT_FIELDS = ("temperature_2m", "relative_humidity_2m", "dew_point_2m",
-                  "cloud_cover", "wind_speed_10m", "surface_pressure")
+                  "cloud_cover", "wind_speed_10m", "wind_gusts_10m",
+                  "surface_pressure")
 HOURLY_FIELDS = ("temperature_2m", "relative_humidity_2m", "dew_point_2m",
                  "cloud_cover", "wind_speed_10m")
 FORECAST_HOURS = 12
@@ -102,6 +103,7 @@ def parse_response(data: dict) -> dict:
         "dew_risk": dew_risk(margin),
         "cloud_cover": num("cloud_cover"),
         "wind_speed": num("wind_speed_10m"),
+        "wind_gust": num("wind_gusts_10m"),
         "pressure": num("surface_pressure"),
         "forecast": parse_hourly(data.get("hourly") or {}),
     }
@@ -152,10 +154,15 @@ async def location_from_state(state) -> Optional[tuple[float, float, float]]:
 class WeatherOnline:
     def __init__(self, get_location: LocationGetter,
                  on_alert: Optional[Alert] = None,
+                 on_dew_alert: Optional[Alert] = None,
+                 alert_margin: float = DEW_ALERT_MARGIN,
                  fetcher: Fetcher = _http_get_json,
                  clock: Callable[[], float] = time.time):
         self._get_location = get_location
         self._on_alert = on_alert
+        self._on_dew_alert = on_dew_alert
+        self.alert_margin = alert_margin
+        self.safety_enabled = on_dew_alert is not None
         self._fetch = fetcher
         self._clock = clock
         self._cache: Optional[dict] = None
@@ -193,14 +200,50 @@ class WeatherOnline:
     async def step(self) -> None:
         """Un aggiornamento + eventuale avviso condensa."""
         data = await self.current(force=True)
-        margin = data.get("dew_margin") if data.get("available") else None
+        if not data.get("available") or data.get("stale"):
+            return           # mai agire su dati vecchi o mancanti
+        margin = data.get("dew_margin")
         if margin is None:
             return
-        if margin < DEW_ALERT_MARGIN and self._alert_armed:
+        rearm = max(DEW_REARM_MARGIN, self.alert_margin + 1.5)
+        if margin < self.alert_margin and self._alert_armed:
             self._alert_armed = False
             await self._notify(data)
-        elif margin >= DEW_REARM_MARGIN:
+            if self._on_dew_alert:
+                try:
+                    await self._on_dew_alert(data)
+                except Exception:  # noqa: BLE001
+                    log.exception("azione su condensa fallita")
+        elif margin >= rearm:
             self._alert_armed = True
+
+    def dew_flag(self, data: dict) -> int:
+        """0 = nessun rischio, 1 = margine sotto 4 °C, 2 = condensa (allarme)."""
+        margin = data.get("dew_margin") if data.get("available") else None
+        if margin is None:
+            return 0
+        if margin < self.alert_margin:
+            return 2
+        return 1 if margin < DEW_WARN_MARGIN else 0
+
+    def watcher_text(self, data: dict) -> str:
+        """Formato chiave=valore per il driver INDI Weather Watcher.
+
+        La chiave `forecast` porta il rischio condensa (0/1/2): nel driver va
+        resa l'unica critica, con intervallo OK 0..1, così Ekos va in allarme
+        solo per la condensa e non per nuvole o vento stimati da internet.
+        """
+        if not data.get("available"):
+            return ""
+        lines = []
+        for key, field in (("temperature", "temperature"), ("humidity", "humidity"),
+                           ("pressure", "pressure"), ("wind", "wind_speed"),
+                           ("gust", "wind_gust"), ("clouds", "cloud_cover")):
+            v = data.get(field)
+            if isinstance(v, (int, float)):
+                lines.append(f"{key}={v:.1f}")
+        lines.append(f"forecast={self.dew_flag(data)}")
+        return "\n".join(lines) + "\n"
 
     async def _notify(self, data: dict) -> None:
         if not self._on_alert:

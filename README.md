@@ -162,6 +162,21 @@ extra configuration.
 
 ---
 
+### Condensa: meteo di zona e messa in sicurezza (v0.10–0.11)
+
+- `GET /api/observatory/weather_online`: meteo di zona da Open-Meteo (temperatura,
+  umidità, punto di rugiada, rischio condensa, previsione 12 h). Posizione da
+  `GEOGRAPHIC_COORD` dei driver INDI.
+- `GET /weather/watcher` (solo da localhost, senza token): gli stessi dati in
+  formato `chiave=valore` per il driver INDI **Weather Watcher**, così Ekos li
+  vede. La chiave `forecast` è il rischio condensa: 0 nessuno, 1 margine < 4 °C,
+  2 condensa. Nel driver rendi critico solo *Forecast* con intervallo OK 0..1.
+- `ASTROARCH_DEW_SAFETY_ENABLED=true` (spento per default): quando il margine
+  temperatura − rugiada scende sotto `ASTROARCH_DEW_ALERT_MARGIN` (2 °C) il
+  bridge ferma Scheduler, Capture e guida, parcheggia la montatura e, solo a
+  park confermato, chiede la chiusura del tetto (`DOME_PARK`). Se il driver del
+  tetto rifiuta, l'app riceve un avviso rosso.
+
 ## API surface
 
 REST endpoints (under `/api/`):
