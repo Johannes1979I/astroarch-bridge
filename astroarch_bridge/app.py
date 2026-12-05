@@ -150,6 +150,13 @@ def create_app() -> FastAPI:
     from .dither_guard import DitherGuard
     dither_guard = DitherGuard(on_alert=state.handle_notification)
 
+    # Meteo di zona (Open-Meteo): umidità e punto di rugiada per chi non ha
+    # un sensore; la posizione arriva da GEOGRAPHIC_COORD dei driver INDI.
+    from .weather_online import WeatherOnline, location_from_state
+    weather = WeatherOnline(get_location=lambda: location_from_state(state),
+                            on_alert=state.handle_notification)
+    bridge.weather = weather if settings.weather_online_enabled else None
+
     watcher = FitsWatcher(
         images_dir=settings.images_dir,
         on_result=_on_frame,
@@ -171,10 +178,13 @@ def create_app() -> FastAPI:
             await dither_guard.start()
         if settings.notify_udp_enabled:
             await notify_listener.start()
+        if settings.weather_online_enabled:
+            await weather.start()
         try:
             yield
         finally:
             log.info("astroarch-bridge shutting down")
+            await weather.stop()
             await dither_guard.stop()
             await kstars_watch.stop()
             await notify_listener.stop()

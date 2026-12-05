@@ -20,6 +20,7 @@ class Bridge:
     state_hub: WsHub
     frames_hub: WsHub
     images_dir: str
+    weather: Optional[object] = None  # weather_online.WeatherOnline
 
 
 def get_bridge(request: Request) -> Bridge:
