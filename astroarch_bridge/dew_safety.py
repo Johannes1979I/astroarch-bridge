@@ -37,8 +37,11 @@ DbusCall = Callable[..., Awaitable[tuple[int, str]]]
 
 _SCHEDULER = ("org.kde.kstars", "/KStars/Ekos/Scheduler",
               "org.kde.kstars.Ekos.Scheduler.stop")
+# Ekos 3.8: Capture.abort(QString train) vuole il nome del treno ottico;
+# senza argomento il metodo non esiste e la sequenza NON viene fermata.
+# "" = tutti i treni / camera principale.
 _CAPTURE = ("org.kde.kstars", "/KStars/Ekos/Capture",
-            "org.kde.kstars.Ekos.Capture.abort")
+            "org.kde.kstars.Ekos.Capture.abort", "")
 _GUIDE = ("org.kde.kstars", "/KStars/Ekos/Guide",
           "org.kde.kstars.Ekos.Guide.abort")
 
