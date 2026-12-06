@@ -56,7 +56,8 @@ def _setup(mount_parked=False, roof=True, **kw):
     calls, alerts = [], []
 
     async def dbus(*args):
-        calls.append(args[-1])
+        # (metodo, argomenti...): un argomento mancante deve far fallire i test
+        calls.append(args[2:] if len(args) > 3 else args[2])
         return 0, ""
 
     async def alert(p):
@@ -76,7 +77,7 @@ async def test_full_sequence_closes_roof_after_park():
     ds, indi, calls, alerts, phd2 = _setup()
     await ds.run(REASON)
     assert calls == ["org.kde.kstars.Ekos.Scheduler.stop",
-                     "org.kde.kstars.Ekos.Capture.abort",
+                     ("org.kde.kstars.Ekos.Capture.abort", ""),
                      "org.kde.kstars.Ekos.Guide.abort"]
     assert phd2.stopped
     names = [s[1] for s in indi.sent]
