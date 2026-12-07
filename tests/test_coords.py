@@ -10,11 +10,11 @@ def test_j2000_identita_a_j2000():
 
 
 def test_precessione_m39_2026():
-    # M39 J2000 21h31m48s +48°26' -> a fine 2026 la RA cresce di ~1,5 min
+    # M39 J2000 21h31m48s +48°26' -> a fine 2026: RA +~58 s, Dec +~0,12° (stima classica)
     t = Time("2026-12-07T20:00:00", scale="utc")
     ra, dec = j2000_to_jnow(21.53, 48.4333, t)
-    assert 0.020 < ra - 21.53 < 0.030          # ~1,3-1,8 minuti di RA
-    assert 0.05 < dec - 48.4333 < 0.20          # ~0,1° in Dec
+    assert 0.014 < ra - 21.53 < 0.018          # ~50-65 s di RA
+    assert 0.10 < dec - 48.4333 < 0.14
 
 
 def test_andata_e_ritorno():
