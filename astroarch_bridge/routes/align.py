@@ -314,9 +314,13 @@ async def solve_sync_mount(
     dev = mount_devs[0]
     await bridge.indi.send_switch(dev, "ON_COORD_SET",
                                    {"SLEW": False, "TRACK": False, "SYNC": True})
+    # il WCS del solve è J2000, EQUATORIAL_EOD_COORD vuole JNow
+    from ..coords import j2000_to_jnow
+    ra_now, dec_now = j2000_to_jnow(r["ra_hours"], r["dec_deg"])
     await bridge.indi.send_number(dev, "EQUATORIAL_EOD_COORD",
-                                   {"RA": r["ra_hours"], "DEC": r["dec_deg"]})
-    return {"ok": True, "synced_to": r}
+                                   {"RA": ra_now, "DEC": dec_now})
+    return {"ok": True, "synced_to": r,
+            "synced_jnow": {"ra_hours": ra_now, "dec_deg": dec_now}}
 
 
 def _parse_dbus_array(raw: str) -> list[float]:

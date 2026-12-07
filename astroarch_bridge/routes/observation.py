@@ -107,7 +107,8 @@ async def run(payload: dict = Body(...), bridge: Bridge = Depends(get_bridge)) -
 
     Body:
       target_name: str opzionale (sarà risolto SIMBAD)
-      ra_hours, dec_deg: float opzionali (alternativa a target_name)
+      ra_hours, dec_deg: float opzionali (alternativa a target_name), JNow
+      epoch: "J2000" opzionale - ra_hours/dec_deg sono J2000 e vengono convertiti
       jobs: list[CaptureJob] opzionale (se assente, no capture)
       do_plate_solve: bool default true
       do_autofocus: bool default false
@@ -141,16 +142,25 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
         if run["target_name"] and (run["ra_hours"] is None or run["dec_deg"] is None):
             try:
                 from astropy.coordinates import SkyCoord
+                from ..coords import j2000_to_jnow
                 sc = await asyncio.to_thread(SkyCoord.from_name, run["target_name"])
-                run["ra_hours"] = float(sc.ra.hour)
-                run["dec_deg"] = float(sc.dec.deg)
+                # SIMBAD restituisce ICRS (J2000): la montatura vuole JNow (EOD)
+                run["ra_hours_j2000"] = float(sc.ra.hour)
+                run["dec_deg_j2000"] = float(sc.dec.deg)
+                run["ra_hours"], run["dec_deg"] = j2000_to_jnow(run["ra_hours_j2000"],
+                                                                run["dec_deg_j2000"])
                 _end_phase(run, "resolve_target", True,
-                           f"{run['target_name']}: RA {run['ra_hours']:.4f}h Dec {run['dec_deg']:.4f}°")
+                           f"{run['target_name']}: RA {run['ra_hours']:.4f}h Dec {run['dec_deg']:.4f}° (JNow)")
             except Exception as e:
                 _end_phase(run, "resolve_target", False, f"SIMBAD: {e}")
                 run["status"] = "failed"
                 run["error"] = "Target resolution failed"
                 return
+        elif str(payload.get("epoch", "")).upper() == "J2000":
+            from ..coords import j2000_to_jnow
+            run["ra_hours_j2000"], run["dec_deg_j2000"] = run["ra_hours"], run["dec_deg"]
+            run["ra_hours"], run["dec_deg"] = j2000_to_jnow(run["ra_hours"], run["dec_deg"])
+            _end_phase(run, "resolve_target", True, "RA/Dec J2000 dal client, convertiti in JNow")
         else:
             _end_phase(run, "resolve_target", True, "RA/Dec forniti dal client")
 
@@ -185,8 +195,14 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
         # 4. Plate solve (opzionale)
         if payload.get("do_plate_solve", True):
             _start_phase(run, "plate_solve")
-            ok, result = await _do_plate_solve(bridge, run, hint_ra=run["ra_hours"] * 15.0,
-                                               hint_dec=run["dec_deg"], hint_radius=5.0)
+            # il solver lavora in J2000: suggerimento in J2000
+            if run.get("ra_hours_j2000") is not None:
+                h_ra, h_dec = run["ra_hours_j2000"], run["dec_deg_j2000"]
+            else:
+                from ..coords import jnow_to_j2000
+                h_ra, h_dec = jnow_to_j2000(run["ra_hours"], run["dec_deg"])
+            ok, result = await _do_plate_solve(bridge, run, hint_ra=h_ra * 15.0,
+                                               hint_dec=h_dec, hint_radius=5.0)
             if not ok:
                 _end_phase(run, "plate_solve", False, "solver failed")
                 run["status"] = "failed"; run["error"] = "plate_solve failed"; return
@@ -198,9 +214,11 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
             try:
                 await bridge.indi.send_switch(mount, "ON_COORD_SET",
                                               {"SLEW": False, "TRACK": False, "SYNC": True})
+                # il WCS del solve è J2000: la sync su EOD vuole JNow
+                from ..coords import j2000_to_jnow
+                s_ra, s_dec = j2000_to_jnow(result["ra_hours"], result["dec_deg"])
                 await bridge.indi.send_number(mount, "EQUATORIAL_EOD_COORD",
-                                              {"RA": result["ra_hours"],
-                                               "DEC": result["dec_deg"]})
+                                              {"RA": s_ra, "DEC": s_dec})
                 # Re-track
                 await asyncio.sleep(0.5)
                 await bridge.indi.send_switch(mount, "ON_COORD_SET",

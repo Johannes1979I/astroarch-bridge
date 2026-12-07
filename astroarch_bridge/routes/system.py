@@ -186,11 +186,15 @@ async def simbad_search(name: str) -> dict:
 
     def _resolve():
         try:
+            from ..coords import j2000_to_jnow
             sc = SkyCoord.from_name(name)
+            ra_now, dec_now = j2000_to_jnow(float(sc.ra.hour), float(sc.dec.deg))
             return {
                 "name": name,
-                "ra_hours": float(sc.ra.hour),
+                "ra_hours": float(sc.ra.hour),          # J2000 (ICRS), come prima
                 "dec_deg": float(sc.dec.deg),
+                "ra_hours_jnow": ra_now,                # per GOTO/SYNC su EQUATORIAL_EOD_COORD
+                "dec_deg_jnow": dec_now,
                 "ra_str": sc.ra.to_string(unit="hour", sep=":", precision=2),
                 "dec_str": sc.dec.to_string(unit="deg", sep=":", precision=2,
                                             alwayssign=True),
