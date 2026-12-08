@@ -2,13 +2,14 @@
 
 Pipeline:
   1. RESOLVE TARGET (SIMBAD se nome) -> RA/Dec
-  2. SLEW + TRACK (mount goto + verifica state Ok)
-  3. PLATE SOLVE (solve-field sull'ultimo frame)
-  4. SYNC mount sul risultato
-  5. AUTOFOCUS (opzionale)
+  2. SLEW + TRACK (mount goto, attesa vera Busy -> Ok)
+  3. PLATE SOLVE + centratura con Ekos Align (Capture & Solve, "Slew to target")
+  4. SYNC mount: la fa Ekos Align a ogni iterazione
+  5. AUTOFOCUS (opzionale, Ekos Focus)
   6. GUIDE CALIBRATE (opzionale, se non già calibrato)
   7. GUIDE START (settle entro N secondi)
-  8. CAPTURE LOAD + START (via Ekos DBus)
+  8. CAPTURE LOAD + START (come /api/capture/ekos_run: cartella e
+     formato dei file sono quelli scelti dall'utente in Ekos)
 
 Ogni fase: state pending|running|done|failed|skipped + messaggio.
 """
@@ -16,13 +17,13 @@ from __future__ import annotations
 
 import asyncio
 import time
-from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
 from ..auth import require_token
 from ..deps import Bridge, get_bridge
 from ._roles import resolve_device
+from . import _observation_ekos as oe
 
 router = APIRouter(prefix="/api/observation", tags=["observation"],
                    dependencies=[Depends(require_token)])
@@ -110,8 +111,12 @@ async def run(payload: dict = Body(...), bridge: Bridge = Depends(get_bridge)) -
       ra_hours, dec_deg: float opzionali (alternativa a target_name), JNow
       epoch: "J2000" opzionale - ra_hours/dec_deg sono J2000 e vengono convertiti
       jobs: list[CaptureJob] opzionale (se assente, no capture)
-      do_plate_solve: bool default true
-      do_autofocus: bool default false
+      do_plate_solve: bool default true (Ekos Align centra il target)
+      align_timeout: float s, default 600
+      do_autofocus: bool default false (Ekos Focus; af_engine="bridge" = vecchio AF interno)
+      af_timeout: float s, default 900
+      slew_timeout: float s, default 300
+      train: str opzionale (optical train per Ekos Capture)
       do_guide_calibrate: bool default false (solo se non già calibrato)
       do_guide_start: bool default true
       use_ekos_capture: bool default true (altrimenti DIRECT)
@@ -166,10 +171,22 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
 
         if _aborted(run): return
 
+        # Il target in J2000 serve a Ekos Align (setTargetCoords vuole J2000)
+        if run.get("ra_hours_j2000") is None:
+            from ..coords import jnow_to_j2000
+            run["ra_hours_j2000"], run["dec_deg_j2000"] = jnow_to_j2000(
+                run["ra_hours"], run["dec_deg"])
+
         # 2. Slew (manda goto with track action)
         _start_phase(run, "slew")
         try:
             mount = await resolve_device(bridge.state, "mount", payload.get("mount_device"))
+            park = await bridge.state.get_property(mount, "TELESCOPE_PARK")
+            if park and any(e.get("name") == "PARK" and e.get("value")
+                            for e in park.get("elements", [])):
+                _end_phase(run, "slew", False,
+                           "montatura parcheggiata: togli il park prima di avviare")
+                run["status"] = "failed"; run["error"] = "mount parked"; return
             await bridge.indi.send_switch(mount, "ON_COORD_SET",
                                           {"SLEW": False, "TRACK": True, "SYNC": False})
             await bridge.indi.send_number(mount, "EQUATORIAL_EOD_COORD",
@@ -181,91 +198,68 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
 
         if _aborted(run): return
 
-        # 3. Tracking - aspetta state Ok per EQUATORIAL_EOD_COORD
+        # 3. Tracking - aspetta che lo slew parta (Busy) e finisca (Ok).
+        # EQUATORIAL_EOD_COORD è già Ok prima del GOTO: aspettare solo "Ok"
+        # faceva passare la fase subito, a montatura ancora in corsa.
         _start_phase(run, "tracking")
-        ok = await _wait_property_state(bridge, mount, "EQUATORIAL_EOD_COORD",
-                                         "Ok", timeout=300)
-        if not ok:
-            _end_phase(run, "tracking", False, "timeout 5 min slew")
-            run["status"] = "failed"; run["error"] = "tracking timeout"; return
-        _end_phase(run, "tracking", True, "mount on target, tracking attivo")
+
+        async def _read_mount():
+            p = await bridge.state.get_property(mount, "EQUATORIAL_EOD_COORD")
+            if not p:
+                return None, None, None
+            ra = dec = None
+            for e in p.get("elements", []):
+                if e.get("name") == "RA": ra = e.get("value")
+                if e.get("name") == "DEC": dec = e.get("value")
+            return p.get("state"), ra, dec
+
+        esito, msg = await oe.wait_goto(
+            _read_mount, run["ra_hours"], run["dec_deg"],
+            timeout=float(payload.get("slew_timeout", 300)),
+            should_abort=lambda: run["status"] == "aborting")
+        if esito == "aborted":
+            await _stop_mount(bridge, mount)
+            _aborted(run); return
+        if esito != "done":
+            _end_phase(run, "tracking", False, msg)
+            run["status"] = "failed"; run["error"] = f"goto {esito}"; return
+        _end_phase(run, "tracking", True, msg)
 
         if _aborted(run): return
 
-        # 4. Plate solve (opzionale)
+        # 4. Plate solve + centratura con Ekos Align ("Slew to target"):
+        # Ekos scatta con le impostazioni della sua scheda Align, risolve,
+        # sincronizza la montatura e corregge il puntamento finché il
+        # target è entro la tolleranza scelta dall'utente.
         if payload.get("do_plate_solve", True):
             _start_phase(run, "plate_solve")
-            # il solver lavora in J2000: suggerimento in J2000
-            if run.get("ra_hours_j2000") is not None:
-                h_ra, h_dec = run["ra_hours_j2000"], run["dec_deg_j2000"]
-            else:
-                from ..coords import jnow_to_j2000
-                h_ra, h_dec = jnow_to_j2000(run["ra_hours"], run["dec_deg"])
-            ok, result = await _do_plate_solve(bridge, run, hint_ra=h_ra * 15.0,
-                                               hint_dec=h_dec, hint_radius=5.0)
+            ok, msg = await _ekos_align_center(bridge, run)
+            if run["status"] == "aborting":
+                _aborted(run); return
             if not ok:
-                _end_phase(run, "plate_solve", False, "solver failed")
+                _end_phase(run, "plate_solve", False, msg)
                 run["status"] = "failed"; run["error"] = "plate_solve failed"; return
-            _end_phase(run, "plate_solve", True,
-                       f"RA {result['ra_hours']:.4f}h Dec {result['dec_deg']:.4f}° "
-                       f"({result['scale_arcsec_px']:.1f}\"/px)")
-            # 5. Sync mount sul solve
-            _start_phase(run, "sync_mount")
-            try:
-                await bridge.indi.send_switch(mount, "ON_COORD_SET",
-                                              {"SLEW": False, "TRACK": False, "SYNC": True})
-                # il WCS del solve è J2000: la sync su EOD vuole JNow
-                from ..coords import j2000_to_jnow
-                s_ra, s_dec = j2000_to_jnow(result["ra_hours"], result["dec_deg"])
-                await bridge.indi.send_number(mount, "EQUATORIAL_EOD_COORD",
-                                              {"RA": s_ra, "DEC": s_dec})
-                # Re-track
-                await asyncio.sleep(0.5)
-                await bridge.indi.send_switch(mount, "ON_COORD_SET",
-                                              {"SLEW": False, "TRACK": True, "SYNC": False})
-                _end_phase(run, "sync_mount", True, "mount sincronizzata sul solve")
-            except Exception as e:
-                _end_phase(run, "sync_mount", False, str(e))
+            _end_phase(run, "plate_solve", True, msg)
+            # 5. La sync l'ha già fatta Ekos Align a ogni iterazione
+            _end_phase(run, "sync_mount", True,
+                       "fatta da Ekos Align durante la centratura", skipped=True)
         else:
             _end_phase(run, "plate_solve", True, "skipped", skipped=True)
             _end_phase(run, "sync_mount", True, "skipped", skipped=True)
 
         if _aborted(run): return
 
-        # 6. Autofocus (opzionale)
+        # 6. Autofocus (opzionale): Ekos Focus, con i parametri della sua GUI
         if payload.get("do_autofocus", False):
             _start_phase(run, "autofocus")
-            try:
-                from .focuser import _AUTOFOCUS_RUNS, _run_autofocus  # type: ignore
-                # Trigger autofocus
-                foc = await resolve_device(bridge.state, "focuser",
-                                           payload.get("focuser_device"))
-                from .align import _resolve_primary_camera
-                cam = await _resolve_primary_camera(bridge, payload.get("camera_device"))
-                pos_prop = await bridge.state.get_property(foc, "ABS_FOCUS_POSITION")
-                cur = pos_prop["elements"][0].get("value", 0) if pos_prop else 0
-                run_id_af = f"af_{int(time.time() * 1000)}"
-                _AUTOFOCUS_RUNS[run_id_af] = {
-                    "id": run_id_af, "focuser": foc, "camera": cam,
-                    "step_size": int(payload.get("af_step_size", 50)),
-                    "n_steps": int(payload.get("af_n_steps", 9)),
-                    "exposure": float(payload.get("af_exposure", 2.0)),
-                    "start_pos": int(cur), "samples": [],
-                    "best_pos": None, "best_hfr": None,
-                    "status": "running", "step_idx": 0, "error": None,
-                }
-                await _run_autofocus(bridge, run_id_af)
-                af = _AUTOFOCUS_RUNS[run_id_af]
-                if af["status"] == "done":
-                    _end_phase(run, "autofocus", True,
-                               f"best pos {af['best_pos']} HFR {af['best_hfr']:.2f}")
-                else:
-                    _end_phase(run, "autofocus", False,
-                               af.get("error") or "autofocus non completato",
-                               skipped=False)
-            except Exception as e:
-                _end_phase(run, "autofocus", False, f"errore: {e}")
-                # Non blocca
+            if payload.get("af_engine") == "bridge":
+                ok, msg = await _bridge_autofocus(bridge, payload)
+            else:
+                ok, msg = await _ekos_autofocus(run)
+            if run["status"] == "aborting":
+                _aborted(run); return
+            # Non blocca: con il fuoco precedente si può comunque riprendere
+            _end_phase(run, "autofocus", ok, msg)
         else:
             _end_phase(run, "autofocus", True, "skipped", skipped=True)
 
@@ -285,16 +279,22 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
                     }, timeout=15.0)
                     # Aspetta che esca da Calibrating
                     deadline = time.time() + 240
+                    guiding = False
                     while time.time() < deadline:
                         if _aborted(run): return
                         st = bridge.phd2.live.get("app_state")
                         if st == "Guiding":
+                            guiding = True
                             break
                         if st == "Stopped":
                             _end_phase(run, "guide_calibrate", False,
                                        "calibration interrotta (Stopped)")
                             run["status"] = "failed"; run["error"] = "guide cal stopped"; return
                         await asyncio.sleep(2)
+                    if not guiding:
+                        _end_phase(run, "guide_calibrate", False,
+                                   "calibrazione non conclusa in 4 minuti")
+                        run["status"] = "failed"; run["error"] = "guide cal timeout"; return
                     _end_phase(run, "guide_calibrate", True, "calibration ok")
             except Exception as e:
                 _end_phase(run, "guide_calibrate", False, f"{e}")
@@ -312,6 +312,7 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
                     _end_phase(run, "guide_start", False, "PHD2 non connesso (skip)",
                                skipped=True)
                 else:
+                    msg = "guiding attivo"
                     if bridge.phd2.live.get("app_state") != "Guiding":
                         await bridge.phd2.call("guide", {
                             "settle": {"pixels": 1.5, "time": 10.0, "timeout": 90.0},
@@ -319,14 +320,24 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
                         }, timeout=15.0)
                         # Aspetta settled
                         deadline = time.time() + 180
+                        settled = False
                         while time.time() < deadline:
                             if _aborted(run): return
                             st = bridge.phd2.live.get("app_state")
                             settling = bridge.phd2.live.get("settling")
                             if st == "Guiding" and not settling:
+                                settled = True
                                 break
                             await asyncio.sleep(2)
-                    _end_phase(run, "guide_start", True, "guiding attivo")
+                        if not settled:
+                            st = bridge.phd2.live.get("app_state")
+                            if st != "Guiding":
+                                _end_phase(run, "guide_start", False,
+                                           f"PHD2 non è in guida (stato {st})")
+                                run["status"] = "failed"; run["error"] = "guide not started"
+                                return
+                            msg = "guiding attivo (assestamento non confermato in 3 min)"
+                    _end_phase(run, "guide_start", True, msg)
             except Exception as e:
                 _end_phase(run, "guide_start", False, f"{e}")
                 run["status"] = "failed"; run["error"] = "guide start failed"; return
@@ -335,39 +346,16 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
 
         if _aborted(run): return
 
-        # 9. Capture load + start (via Ekos)
+        # 9. Capture load + start (via Ekos): stessa strada di
+        # /api/capture/ekos_run, quindi cartella e nome file sono quelli
+        # che l'utente ha scelto in Ekos (userdb), train e dither inclusi.
         jobs = payload.get("jobs") or []
         if jobs:
             _start_phase(run, "capture_load")
             if payload.get("use_ekos_capture", True):
-                try:
-                    from .capture_ekos import _esq_for_jobs, _dbus_call, EKOS_DBUS_SERVICE, EKOS_CAPTURE_PATH
-                    from ..config import get_settings as _gs
-                    fits_dir = str(_gs().images_dir)
-                    esq = _esq_for_jobs(jobs, target_name=run["target_name"] or "Observation",
-                                        fits_dir=fits_dir)
-                    save_dir = Path(fits_dir) / "AstroarchInterface"
-                    save_dir.mkdir(parents=True, exist_ok=True)
-                    esq_path = save_dir / f"obs_{run['id']}.esq"
-                    esq_path.write_text(esq, encoding="utf-8")
-                    rc, out = await _dbus_call(EKOS_DBUS_SERVICE, EKOS_CAPTURE_PATH,
-                                                "org.kde.kstars.Ekos.Capture.clearSequenceQueue")
-                    rc, out = await _dbus_call(EKOS_DBUS_SERVICE, EKOS_CAPTURE_PATH,
-                                                "org.kde.kstars.Ekos.Capture.loadSequenceQueue",
-                                                str(esq_path), "", "true",
-                                                run["target_name"] or "Observation")
-                    if rc != 0 or out.lower() == "false":
-                        _end_phase(run, "capture_load", False, f"loadSequenceQueue: {out}")
-                        run["status"] = "failed"; run["error"] = "capture load failed"; return
-                    _end_phase(run, "capture_load", True, f"{len(jobs)} job in coda Ekos")
-                    # Start
-                    _start_phase(run, "capture_started")
-                    rc, out = await _dbus_call(EKOS_DBUS_SERVICE, EKOS_CAPTURE_PATH,
-                                                "org.kde.kstars.Ekos.Capture.start", "")
-                    _end_phase(run, "capture_started", rc == 0, out or "started")
-                except Exception as e:
-                    _end_phase(run, "capture_load", False, f"{e}")
-                    run["status"] = "failed"; run["error"] = "capture load exception"; return
+                ok = await _ekos_capture(bridge, run, jobs)
+                if not ok:
+                    run["status"] = "failed"; return
             else:
                 # DIRECT: non avviato qui, l'app userà SequenceRunner
                 _end_phase(run, "capture_load", True, "DIRECT mode (app gestisce)",
@@ -403,40 +391,168 @@ async def _wait_property_state(bridge: Bridge, dev: str, name: str,
     return False
 
 
-async def _do_plate_solve(bridge: Bridge, run: dict,
-                           hint_ra: float, hint_dec: float,
-                           hint_radius: float) -> tuple[bool, dict]:
-    from .align import _SOLVE_RUNS, _run_solve
-    from ..config import get_settings
-    snap = await bridge.state.snapshot()
-    last = snap.get("last_frame", {}) or {}
-    fits_path = last.get("path")
-    if not fits_path:
-        # Catturiamo un frame veloce
+async def _stop_mount(bridge: Bridge, mount: str) -> None:
+    """Sessione annullata durante il GOTO: ferma la montatura."""
+    try:
+        await bridge.indi.send_switch(mount, "TELESCOPE_ABORT_MOTION", {"ABORT": True})
+    except Exception:
+        pass
+
+
+async def _ekos_align_center(bridge: Bridge, run: dict) -> tuple[bool, str]:
+    """Capture & Solve di Ekos Align con azione "Slew to target".
+
+    Ekos usa esposizione, binning, train e tolleranza della sua scheda
+    Align; il bridge imposta solo il target (J2000) e l'azione, come fa
+    /api/align/ekos_capture_and_solve.
+    """
+    from .align import ekos_capture_and_solve
+    payload = run["payload"]
+    log_before = await oe.align_last_log()
+    try:
+        await ekos_capture_and_solve({
+            "target_ra_hours": run["ra_hours_j2000"],
+            "target_dec_deg": run["dec_deg_j2000"],
+            "solver_action": 1,
+        }, bridge)
+    except HTTPException as e:
+        return False, f"Ekos Align non è partito: {e.detail}"
+    except Exception as e:
+        return False, f"Ekos Align non è partito: {e}"
+
+    async def _log_changed() -> bool:
+        return (await oe.align_last_log()) != log_before
+
+    timeout = float(payload.get("align_timeout", 600))
+    esito, _ = await oe.wait_module(
+        oe.align_status, busy=oe.ALIGN_BUSY,
+        done=lambda s: s == oe.ALIGN_COMPLETE, stopped=oe.ALIGN_STOPPED,
+        timeout=timeout, should_abort=lambda: run["status"] == "aborting",
+        changed=_log_changed)
+    if esito in ("aborted", "timeout"):
+        await oe.align_abort()
+    ultimo = await oe.align_last_log()
+    if esito == "done":
+        sol = await oe.align_solution()
+        pos = (f"RA {sol[0] / 15.0:.4f}h Dec {sol[1]:.4f}° J2000. " if sol else "")
+        return True, f"centrato da Ekos Align. {pos}{ultimo}".strip()
+    if esito == "failed":
+        return False, f"Ekos Align fallito: {ultimo}"
+    if esito == "not_started":
+        return False, f"Ekos Align non ha iniziato a lavorare: {ultimo}"
+    if esito == "timeout":
+        return False, f"Ekos Align non ha finito in {int(timeout // 60)} min (fermato): {ultimo}"
+    return False, "annullato"
+
+
+async def _ekos_autofocus(run: dict) -> tuple[bool, str]:
+    """Autofocus di Ekos (pulsante Auto Focus), con i parametri della sua GUI."""
+    from .focuser_ekos import ekos_start
+    payload = run["payload"]
+    try:
+        await ekos_start({})
+    except HTTPException as e:
+        return False, f"Ekos Focus non è partito: {e.detail}"
+    except Exception as e:
+        return False, f"Ekos Focus non è partito: {e}"
+    timeout = float(payload.get("af_timeout", 900))
+    esito, last = await oe.wait_module(
+        oe.focus_status, busy=oe.FOCUS_BUSY,
+        done=lambda s: s == "complete", stopped=oe.FOCUS_STOPPED,
+        timeout=timeout, should_abort=lambda: run["status"] == "aborting")
+    if esito in ("aborted", "timeout"):
+        await oe.focus_abort()
+    return esito == "done", {
+        "done": "autofocus Ekos completato",
+        "failed": f"autofocus Ekos non riuscito ({last}): resta il fuoco di prima",
+        "not_started": "autofocus Ekos non è partito",
+        "timeout": f"autofocus Ekos non finito in {int(timeout // 60)} min (fermato)",
+        "aborted": "annullato",
+    }[esito]
+
+
+async def _bridge_autofocus(bridge: Bridge, payload: dict) -> tuple[bool, str]:
+    """Autofocus interno del bridge (af_engine="bridge", comportamento < 0.12)."""
+    try:
+        from .focuser import _AUTOFOCUS_RUNS, _run_autofocus  # type: ignore
         from .align import _resolve_primary_camera
-        cam = await _resolve_primary_camera(bridge, run["payload"].get("camera_device"))
-        await bridge.indi.send_number(cam, "CCD_EXPOSURE", {"CCD_EXPOSURE_VALUE": 5})
-        ok = await _wait_property_state(bridge, cam, "CCD_EXPOSURE", "Ok", 30)
-        if not ok:
-            return False, {}
-        await asyncio.sleep(2)
-        snap = await bridge.state.snapshot()
-        last = snap.get("last_frame", {}) or {}
-        fits_path = last.get("path")
-        if not fits_path:
-            return False, {}
-    s = get_settings()
-    p = Path(fits_path)
-    if not p.is_absolute():
-        p = s.images_dir / p
-    if not p.exists():
-        return False, {}
-    sv_id = f"sv_{int(time.time()*1000)}"
-    _SOLVE_RUNS[sv_id] = {"id": sv_id, "path": str(p), "status": "running",
-                          "result": None, "error": None, "stdout_tail": ""}
-    await _run_solve(sv_id, p, {"hint_ra": hint_ra, "hint_dec": hint_dec,
-                                 "hint_radius": hint_radius})
-    sv = _SOLVE_RUNS[sv_id]
-    if sv["status"] == "done" and sv["result"]:
-        return True, sv["result"]
-    return False, {}
+        foc = await resolve_device(bridge.state, "focuser", payload.get("focuser_device"))
+        cam = await _resolve_primary_camera(bridge, payload.get("camera_device"))
+        pos_prop = await bridge.state.get_property(foc, "ABS_FOCUS_POSITION")
+        cur = pos_prop["elements"][0].get("value", 0) if pos_prop else 0
+        run_id_af = f"af_{int(time.time() * 1000)}"
+        _AUTOFOCUS_RUNS[run_id_af] = {
+            "id": run_id_af, "focuser": foc, "camera": cam,
+            "step_size": int(payload.get("af_step_size", 50)),
+            "n_steps": int(payload.get("af_n_steps", 9)),
+            "exposure": float(payload.get("af_exposure", 2.0)),
+            "start_pos": int(cur), "samples": [],
+            "best_pos": None, "best_hfr": None,
+            "status": "running", "step_idx": 0, "error": None,
+        }
+        await _run_autofocus(bridge, run_id_af)
+        af = _AUTOFOCUS_RUNS[run_id_af]
+        if af["status"] == "done":
+            return True, f"best pos {af['best_pos']} HFR {af['best_hfr']:.2f}"
+        return False, af.get("error") or "autofocus non completato"
+    except Exception as e:
+        return False, f"errore: {e}"
+
+
+_CAPTURE_PASSTHROUGH = ("fits_dir", "placeholder_format", "placeholder_suffix",
+                        "upload_mode", "master", "ditherAmount", "ditherSettleTime",
+                        "ditherSettlePixels", "ditherFrequency", "ditherRaOnly")
+
+
+async def _ekos_capture(bridge: Bridge, run: dict, jobs: list) -> bool:
+    """Carica e avvia la sequenza come /api/capture/ekos_run.
+
+    Aggiorna le fasi capture_load e capture_started; False = sessione fallita.
+    """
+    from .capture_ekos import (ekos_run, ekos_status, _read_ekos_capture_settings,
+                               _read_active_train_id)
+    payload = run["payload"]
+    req = {
+        "jobs": jobs,
+        "target": run["target_name"] or payload.get("target") or "Observation",
+        "train": payload.get("train") or "",
+        "auto_start": True,
+    }
+    for k in _CAPTURE_PASSTHROUGH:
+        if payload.get(k) is not None:
+            req[k] = payload[k]
+    try:
+        res = await ekos_run(req, bridge)
+    except HTTPException as e:
+        _end_phase(run, "capture_load", False, f"Ekos Capture: {e.detail}")
+        run["error"] = "capture load failed"
+        return False
+    except Exception as e:
+        _end_phase(run, "capture_load", False, f"{e}")
+        run["error"] = "capture load exception"
+        return False
+    st = await ekos_status()
+    n = st.get("job_count") or 0
+    if n <= 0:
+        _end_phase(run, "capture_load", False,
+                   "la coda di Ekos Capture è vuota dopo il caricamento")
+        run["error"] = "capture queue empty"
+        return False
+    cartella = (req.get("fits_dir")
+                or _read_ekos_capture_settings(_read_active_train_id()).get("fits_dir")
+                or "cartella impostata in Ekos")
+    _end_phase(run, "capture_load", True, f"{n} job in coda Ekos, pose in {cartella}")
+
+    _start_phase(run, "capture_started")
+    if not res.get("started"):
+        _end_phase(run, "capture_started", False,
+                   f"Capture.start: {res.get('start_response') or 'rifiutato'}")
+        run["error"] = "capture start failed"
+        return False
+    await asyncio.sleep(3)
+    st = await ekos_status()
+    aj = st.get("active_job_id")
+    _end_phase(run, "capture_started", True,
+               "sequenza avviata in Ekos"
+               + (f" (job {aj + 1} di {n})" if isinstance(aj, int) and aj >= 0 else ""))
+    return True
