@@ -1,0 +1,203 @@
+"""Attese "vere" per l'orchestratore /api/observation/run (v0.12.0).
+
+Prima di v0.12.0 observation/run:
+  - considerava finito il GOTO appena EQUATORIAL_EOD_COORD era Ok, ma la
+    proprietà è GIÀ Ok prima che il driver riceva lo slew: la fase
+    "tracking" passava subito, con la montatura ancora ferma o in corsa;
+  - risolveva l'ULTIMO frame salvato (last_frame) con il solver interno,
+    cioè spesso un'immagine vecchia di un'altra zona di cielo;
+  - salvava le pose in una cartella del bridge invece che in quella
+    scelta dall'utente in Ekos.
+
+Qui ci sono solo le attese, scritte in modo che i test possano sostituire
+le letture di stato (align_status, focus_status, mount_state) senza Ekos.
+Il bridge resta un client secondario: legge stati, avvia i moduli Ekos con
+le impostazioni che l'utente ha scelto nella GUI e non cambia nulla altro.
+"""
+from __future__ import annotations
+
+import asyncio
+import math
+import time
+from typing import Awaitable, Callable
+
+ALIGN_PATH = "/KStars/Ekos/Align"
+
+# Ekos::AlignState (ekos.h): 0 idle, 1 complete, 2 failed, 3 aborted,
+# 4 progress, 5 successful, 6 syncing, 7 slewing, 8 rotating, 9 suspended
+ALIGN_BUSY = {4, 5, 6, 7, 8}
+ALIGN_COMPLETE = 1
+ALIGN_STOPPED = {2, 3}
+
+# Etichette di focuser_ekos._focus_status_label
+FOCUS_BUSY = {"waiting", "progress", "frame_adjusted", "framing", "changing"}
+FOCUS_STOPPED = {"failed", "aborted"}
+
+# Quanto può restare "fermo/fallito" un modulo prima di crederci: Ekos
+# riprova da solo (nuovo scatto dopo un solve fallito, passo successivo
+# dell'autofocus) e tra un tentativo e l'altro lo stato è failed per un
+# attimo.
+STOP_CONFIRM_S = 8.0
+
+
+# --------------------------------------------------------------------------
+# Letture di stato (sostituibili nei test)
+# --------------------------------------------------------------------------
+
+async def align_status() -> int | None:
+    from .capture_ekos import _dbus_call, EKOS_DBUS_SERVICE
+    rc, raw = await _dbus_call(EKOS_DBUS_SERVICE, ALIGN_PATH,
+                               "org.kde.kstars.Ekos.Align.status")
+    raw = raw.strip()
+    return int(raw) if rc == 0 and raw.lstrip("-").isdigit() else None
+
+
+async def align_last_log() -> str:
+    from .capture_ekos import _dbus_call, EKOS_DBUS_SERVICE
+    rc, raw = await _dbus_call(EKOS_DBUS_SERVICE, ALIGN_PATH,
+                               "org.kde.kstars.Ekos.Align.logText")
+    if rc != 0:
+        return ""
+    for line in raw.split("\n"):
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+async def align_abort() -> None:
+    from .capture_ekos import _dbus_call, EKOS_DBUS_SERVICE
+    await _dbus_call(EKOS_DBUS_SERVICE, ALIGN_PATH,
+                     "org.kde.kstars.Ekos.Align.abort")
+
+
+async def align_solution() -> tuple[float, float] | None:
+    """(ra_deg, dec_deg) J2000 dell'ultimo solve di Ekos, se c'è."""
+    try:
+        from .align import _dbus_call_literal, _parse_dbus_array
+        raw = await _dbus_call_literal(
+            ALIGN_PATH, "org.kde.kstars.Ekos.Align.getSolutionResult")
+        vals = _parse_dbus_array(raw)
+        if len(vals) >= 3 and (vals[1] or vals[2]):
+            return float(vals[1]), float(vals[2])
+    except Exception:
+        pass
+    return None
+
+
+async def focus_status() -> str:
+    from .focuser_ekos import ekos_state
+    st = await ekos_state(train="")
+    return st.get("status_label") or "unknown"
+
+
+async def focus_abort() -> None:
+    from .focuser_ekos import ekos_abort
+    await ekos_abort({})
+
+
+# --------------------------------------------------------------------------
+# Attesa generica su un modulo Ekos
+# --------------------------------------------------------------------------
+
+async def wait_module(read: Callable[[], Awaitable[object]], *,
+                      busy: set, done: Callable[[object], bool],
+                      stopped: set, timeout: float,
+                      should_abort: Callable[[], bool],
+                      start_grace: float = 30.0,
+                      poll: float = 2.0,
+                      stop_confirm: float = STOP_CONFIRM_S,
+                      changed: Callable[[], Awaitable[bool]] | None = None,
+                      ) -> tuple[str, object]:
+    """Aspetta che un modulo Ekos appena avviato arrivi in fondo.
+
+    Ritorna (esito, ultimo_stato) con esito in:
+      "done"      il modulo è passato per uno stato di lavoro e ha finito
+      "failed"    è rimasto fallito/annullato per stop_confirm secondi
+      "not_started" in start_grace secondi non si è mai visto lavorare
+      "timeout"   è ancora al lavoro allo scadere
+      "aborted"   la sessione è stata annullata dall'utente
+
+    Uno stato "finito" visto PRIMA di uno stato di lavoro vale solo se
+    changed() dice che è un risultato nuovo (es. il log è cambiato): così
+    il "complete" rimasto dal solve precedente non viene scambiato per
+    quello nuovo.
+    """
+    t0 = time.monotonic()
+    seen_busy = False
+    stopped_since: float | None = None
+    last: object = None
+    while True:
+        if should_abort():
+            return "aborted", last
+        now = time.monotonic()
+        if now - t0 > timeout:
+            return "timeout", last
+        last = await read()
+        if last in busy:
+            seen_busy = True
+            stopped_since = None
+        elif done(last):
+            if seen_busy or (changed is not None and await changed()):
+                return "done", last
+        elif last in stopped and (seen_busy or (changed is not None and await changed())):
+            if stopped_since is None:
+                stopped_since = now
+            elif now - stopped_since >= stop_confirm:
+                return "failed", last
+        if not seen_busy and stopped_since is None and now - t0 > start_grace:
+            return "not_started", last
+        await asyncio.sleep(poll)
+
+
+# --------------------------------------------------------------------------
+# GOTO: aspetta davvero la fine dello slew
+# --------------------------------------------------------------------------
+
+def angular_distance_deg(ra1_h: float, dec1: float, ra2_h: float, dec2: float) -> float:
+    r1, d1 = math.radians(ra1_h * 15.0), math.radians(dec1)
+    r2, d2 = math.radians(ra2_h * 15.0), math.radians(dec2)
+    c = (math.sin(d1) * math.sin(d2)
+         + math.cos(d1) * math.cos(d2) * math.cos(r1 - r2))
+    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+
+
+async def wait_goto(read: Callable[[], Awaitable[tuple[str | None, float | None, float | None]]],
+                    target_ra_h: float, target_dec: float, *,
+                    timeout: float, should_abort: Callable[[], bool],
+                    busy_grace: float = 10.0, near_deg: float = 0.5,
+                    poll: float = 0.8) -> tuple[str, str]:
+    """Aspetta Busy → Ok su EQUATORIAL_EOD_COORD dopo un GOTO.
+
+    read() → (state, ra_hours, dec_deg) correnti della montatura.
+    Ritorna (esito, messaggio) con esito "done" | "failed" | "timeout" |
+    "aborted". Se il driver non passa mai per Busy entro busy_grace
+    secondi, il GOTO vale solo se la montatura è già entro near_deg dal
+    target (slew minuscolo, troppo breve per vederlo); altrimenti è un
+    comando ignorato o rifiutato.
+    """
+    t0 = time.monotonic()
+    seen_busy = False
+    while True:
+        if should_abort():
+            return "aborted", "annullato"
+        elapsed = time.monotonic() - t0
+        if elapsed > timeout:
+            return "timeout", f"slew non concluso in {int(timeout)} s"
+        state, ra, dec = await read()
+        if state == "Alert":
+            return "failed", "il driver della montatura ha segnalato un errore (Alert)"
+        if state == "Busy":
+            seen_busy = True
+        elif state == "Ok":
+            dist = (angular_distance_deg(ra, dec, target_ra_h, target_dec)
+                    if ra is not None and dec is not None else None)
+            if seen_busy:
+                return "done", ("montatura arrivata sul target"
+                                + (f" (scarto {dist * 60:.1f}')" if dist is not None else ""))
+            if elapsed > busy_grace:
+                if dist is not None and dist <= near_deg:
+                    return "done", f"montatura già sul target (scarto {dist * 60:.1f}')"
+                where = f" a {dist:.1f}° dal target" if dist is not None else ""
+                return "failed", ("GOTO non partito: la montatura non si è mossa"
+                                  + where)
+        await asyncio.sleep(poll)

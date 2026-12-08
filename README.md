@@ -177,6 +177,24 @@ extra configuration.
   park confermato, chiede la chiusura del tetto (`DOME_PARK`). Se il driver del
   tetto rifiuta, l'app riceve un avviso rosso.
 
+### Sessione completa: observation/run con i moduli Ekos (v0.12)
+
+`POST /api/observation/run` ora usa gli stessi moduli che useresti a mano in Ekos:
+
+- **GOTO**: aspetta che la montatura parta (`Busy`) e arrivi (`Ok`); se è
+  parcheggiata o il GOTO non parte, la sessione si ferma con un messaggio chiaro.
+- **Centratura**: Ekos Align *Capture & Solve* con azione *Slew to target* sul
+  target J2000, con esposizione, binning e tolleranza della scheda Align. Prima
+  il bridge risolveva l'ultimo file salvato, spesso vecchio.
+- **Autofocus** (`do_autofocus`): Ekos Focus con i parametri della sua GUI
+  (`af_engine: "bridge"` per il vecchio autofocus interno).
+- **Pose**: stessa strada di `capture/ekos_run`, quindi cartella e nome dei file
+  sono quelli scelti in Ekos, con train e dither. La fase fallisce se la coda di
+  Ekos resta vuota.
+
+Tempi massimi regolabili: `slew_timeout` (300 s), `align_timeout` (600 s),
+`af_timeout` (900 s).
+
 ## API surface
 
 REST endpoints (under `/api/`):
