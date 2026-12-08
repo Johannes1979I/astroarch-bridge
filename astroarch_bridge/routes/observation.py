@@ -30,6 +30,9 @@ router = APIRouter(prefix="/api/observation", tags=["observation"],
 
 _RUNS: dict[str, dict] = {}
 
+# Stati di PHD2 in cui la montatura riceve impulsi di guida
+_PHD2_ATTIVO = ("Guiding", "Calibrating", "LostLock")
+
 PHASES = [
     "resolve_target",
     "slew",
@@ -117,6 +120,7 @@ async def run(payload: dict = Body(...), bridge: Bridge = Depends(get_bridge)) -
       af_timeout: float s, default 900
       slew_timeout: float s, default 300
       train: str opzionale (optical train per Ekos Capture)
+      guide_cal_timeout: float s, default 600 (calibrazione PHD2)
       do_guide_calibrate: bool default false (solo se non già calibrato)
       do_guide_start: bool default true
       use_ekos_capture: bool default true (altrimenti DIRECT)
@@ -187,11 +191,19 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
                 _end_phase(run, "slew", False,
                            "montatura parcheggiata: togli il park prima di avviare")
                 run["status"] = "failed"; run["error"] = "mount parked"; return
+            # PHD2 in guida durante un GOTO inseguirebbe la stella che scappa
+            # (impulsi a vuoto, poi "stella persa"): va fermato prima. La
+            # fase guide_start la riavvia sul nuovo campo, la calibrazione resta.
+            nota = ""
+            if (bridge.phd2.state == "connected"
+                    and bridge.phd2.live.get("app_state") in _PHD2_ATTIVO):
+                await bridge.phd2.call("stop_capture", timeout=5.0)
+                nota = " (guida PHD2 fermata prima del GOTO)"
             await bridge.indi.send_switch(mount, "ON_COORD_SET",
                                           {"SLEW": False, "TRACK": True, "SYNC": False})
             await bridge.indi.send_number(mount, "EQUATORIAL_EOD_COORD",
                                           {"RA": run["ra_hours"], "DEC": run["dec_deg"]})
-            _end_phase(run, "slew", True, f"comando slew inviato a {mount}")
+            _end_phase(run, "slew", True, f"comando slew inviato a {mount}{nota}")
         except Exception as e:
             _end_phase(run, "slew", False, str(e))
             run["status"] = "failed"; run["error"] = "slew failed"; return
@@ -277,23 +289,29 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
                         "settle": {"pixels": 1.5, "time": 10.0, "timeout": 60.0},
                         "recalibrate": True,
                     }, timeout=15.0)
-                    # Aspetta che esca da Calibrating
-                    deadline = time.time() + 240
+                    # Aspetta che esca da Calibrating: con pose di guida da 4 s
+                    # la calibrazione dell'EQ8 dura circa 4 minuti, più la
+                    # scelta della stella
+                    cal_timeout = float(payload.get("guide_cal_timeout", 600))
+                    deadline = time.time() + cal_timeout
                     guiding = False
+                    # Subito dopo "guide" lo stato letto può essere ancora
+                    # "Stopped" (es. PHD2 fermato prima del GOTO): non è un errore
+                    t_cal = time.time()
                     while time.time() < deadline:
                         if _aborted(run): return
                         st = bridge.phd2.live.get("app_state")
                         if st == "Guiding":
                             guiding = True
                             break
-                        if st == "Stopped":
+                        if st == "Stopped" and time.time() - t_cal > 20:
                             _end_phase(run, "guide_calibrate", False,
                                        "calibration interrotta (Stopped)")
                             run["status"] = "failed"; run["error"] = "guide cal stopped"; return
                         await asyncio.sleep(2)
                     if not guiding:
                         _end_phase(run, "guide_calibrate", False,
-                                   "calibrazione non conclusa in 4 minuti")
+                                   f"calibrazione non conclusa in {int(cal_timeout // 60)} min")
                         run["status"] = "failed"; run["error"] = "guide cal timeout"; return
                     _end_phase(run, "guide_calibrate", True, "calibration ok")
             except Exception as e:
@@ -318,8 +336,12 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
                             "settle": {"pixels": 1.5, "time": 10.0, "timeout": 90.0},
                             "recalibrate": False,
                         }, timeout=15.0)
-                        # Aspetta settled
-                        deadline = time.time() + 180
+                        # Aspetta settled. Se PHD2 non è calibrato, "guide"
+                        # calibra prima: serve il tempo della calibrazione.
+                        attesa = 180.0
+                        if not bridge.phd2.live.get("calibrated"):
+                            attesa += float(payload.get("guide_cal_timeout", 600))
+                        deadline = time.time() + attesa
                         settled = False
                         while time.time() < deadline:
                             if _aborted(run): return
@@ -336,7 +358,8 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
                                            f"PHD2 non è in guida (stato {st})")
                                 run["status"] = "failed"; run["error"] = "guide not started"
                                 return
-                            msg = "guiding attivo (assestamento non confermato in 3 min)"
+                            msg = (f"guiding attivo (assestamento non confermato in "
+                                   f"{int(attesa // 60)} min)")
                     _end_phase(run, "guide_start", True, msg)
             except Exception as e:
                 _end_phase(run, "guide_start", False, f"{e}")

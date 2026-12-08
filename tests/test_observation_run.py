@@ -41,10 +41,13 @@ class FakeIndi:
 
 
 class FakePhd2:
-    state = "connected"
-    live = {"app_state": "Guiding", "settling": False}
+    def __init__(self):
+        self.state = "connected"
+        self.live = {"app_state": "Guiding", "settling": False, "calibrated": True}
+        self.calls = []
 
-    async def call(self, *a, **k):
+    async def call(self, method, *a, **k):
+        self.calls.append(method)
         return None
 
 
@@ -184,3 +187,34 @@ async def test_failed_align_stops_the_session(fast, monkeypatch):
     assert run["error"] == "plate_solve failed"
     ph = {p["name"]: p for p in run["phases"]}
     assert ph["capture_load"]["status"] == "pending"
+
+
+async def test_guiding_is_stopped_before_the_goto(fast, monkeypatch):
+    order = []
+    bridge = FakeBridge(["Busy", "Ok"])
+    real_call = bridge.phd2.call
+
+    async def call(method, *a, **k):
+        order.append(("phd2", method))
+        return await real_call(method, *a, **k)
+    bridge.phd2.call = call
+    real_number = bridge.indi.send_number
+
+    async def number(dev, name, values):
+        order.append(("indi", name))
+        return await real_number(dev, name, values)
+    bridge.indi.send_number = number
+    run = _start(_payload(do_plate_solve=False, do_guide_start=False, jobs=[]), bridge)
+    await observation._run_observation(bridge, run)
+    assert run["status"] == "done", run
+    assert order[:2] == [("phd2", "stop_capture"), ("indi", "EQUATORIAL_EOD_COORD")]
+    assert "fermata" in run["phases"][1]["msg"]
+
+
+async def test_no_stop_when_phd2_is_idle(fast):
+    bridge = FakeBridge(["Busy", "Ok"])
+    bridge.phd2.live["app_state"] = "Stopped"
+    run = _start(_payload(do_plate_solve=False, do_guide_start=False, jobs=[]), bridge)
+    await observation._run_observation(bridge, run)
+    assert run["status"] == "done", run
+    assert "stop_capture" not in bridge.phd2.calls
