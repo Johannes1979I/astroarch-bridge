@@ -218,3 +218,16 @@ async def test_no_stop_when_phd2_is_idle(fast):
     await observation._run_observation(bridge, run)
     assert run["status"] == "done", run
     assert "stop_capture" not in bridge.phd2.calls
+
+
+async def test_run_is_refused_while_ekos_is_capturing(monkeypatch):
+    from fastapi import HTTPException
+
+    async def busy():
+        return {"job_count": 2, "active_job_id": 0}
+    monkeypatch.setattr(capture_ekos, "ekos_status", busy)
+    prima = len(observation._RUNS)
+    with pytest.raises(HTTPException) as e:
+        await observation.run(_payload(), FakeBridge(["Ok"]))
+    assert e.value.status_code == 409
+    assert len(observation._RUNS) == prima      # nessuna sessione partita

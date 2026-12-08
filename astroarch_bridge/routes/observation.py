@@ -121,6 +121,7 @@ async def run(payload: dict = Body(...), bridge: Bridge = Depends(get_bridge)) -
       slew_timeout: float s, default 300
       train: str opzionale (optical train per Ekos Capture)
       guide_cal_timeout: float s, default 600 (calibrazione PHD2)
+      force: bool default false - avvia anche se Ekos sta scattando (409 altrimenti)
       do_guide_calibrate: bool default false (solo se non già calibrato)
       do_guide_start: bool default true
       use_ekos_capture: bool default true (altrimenti DIRECT)
@@ -131,6 +132,21 @@ async def run(payload: dict = Body(...), bridge: Bridge = Depends(get_bridge)) -
     if target is None and (ra is None or dec is None):
         raise HTTPException(status_code=400,
                             detail="target_name o (ra_hours, dec_deg) richiesti")
+
+    # Un GOTO in mezzo a una sequenza di Ekos rovina le pose in corso (e
+    # ekos_run svuoterebbe la coda): si rifiuta, salvo force=true.
+    if not payload.get("force"):
+        from .capture_ekos import ekos_status
+        try:
+            cap = await ekos_status()
+        except Exception:
+            cap = {}
+        aj = cap.get("active_job_id")
+        if isinstance(aj, int) and aj >= 0:
+            raise HTTPException(
+                status_code=409,
+                detail=(f"Ekos sta già scattando (job {aj + 1} di "
+                        f"{cap.get('job_count')}): ferma prima la sequenza"))
 
     run = _new_run(target)
     run["payload"] = dict(payload)
