@@ -134,3 +134,27 @@ def test_filter_choice():
     assert planner._filtro("galassie", ["L-Ultimate", "UV/IR Cut"]) == "UV/IR Cut"
     assert planner._filtro("galassie", []) is None
     assert np.isfinite(ephem.moon_illumination(time.time()))
+
+
+def test_up_now_only_when_dark_and_high():
+    ogg = [_obj("IC 1805", "nebulose", 5, 38.173, 61.4569, 7.0, 60.0),
+           _obj("M 42", "nebulose", 5, 83.8187, -5.3897, 4.0, 90.0)]
+    pomeriggio = time.mktime((2026, 12, 29, 15, 0, 0, 0, 0, -1))
+    sera = time.mktime((2026, 12, 29, 20, 0, 0, 0, 0, -1))
+    for now, attesi in ((pomeriggio, {"IC 1805": False, "M 42": False}),
+                        (sera, {"IC 1805": True, "M 42": False})):     # M 42 sale dopo le 21
+        neb = {o["name"]: o for c in planner.calcola(ogg, LAT, LON, RIG, now)["categories"]
+               for o in c["objects"]}
+        assert {k: neb[k]["up_now"] for k in attesi} == attesi
+        if not attesi["M 42"]:
+            assert neb["M 42"]["above_from"] > now
+
+
+def test_site_falls_back_to_kstars_location(tmp_path):
+    rc = tmp_path / "kstarsrc"
+    rc.write_text("[Capture]\nLatitude=1\n\n[Location]\nCityName=Roma\nElevation=50\n"
+                  "Latitude=41.9\nLongitude=347.5\n", encoding="utf-8")
+    assert planner.sito_kstars(rc) == {"lat": 41.9, "lon": -12.5, "elev": 50.0, "source": "kstars"}
+    assert planner.sito_kstars(tmp_path / "manca") is None
+    rc.write_text("[Location]\nCityName=Roma\n", encoding="utf-8")
+    assert planner.sito_kstars(rc) is None

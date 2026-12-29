@@ -214,6 +214,12 @@ Tempi massimi regolabili: `slew_timeout` (300 s), `align_timeout` (600 s),
 - `observation/run` accetta `livestack: true` (stack da zero all'avvio delle
   pose) e, se i job hanno `temperatureC`, accende il raffreddamento già
   durante il GOTO (`cool_early`, attivo di default).
+- **Partenza programmata** (v0.13.1): `observation/run` con `start_at` (epoch,
+  max 24 h) aspetta nella fase `wait_start` (annullabile) e all'orario
+  ricontrolla che Ekos non stia già scattando. Il piano segna con `up_now` gli
+  oggetti fotografabili subito; `above_from` è l'ora in cui superano
+  `min_alt` col buio. Se INDI non ha mai dato la posizione, il piano usa
+  quella scelta in KStars (`kstarsrc`, `[Location]`).
 
 ## API surface
 

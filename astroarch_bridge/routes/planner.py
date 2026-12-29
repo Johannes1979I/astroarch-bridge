@@ -65,7 +65,37 @@ async def _sito(bridge: Bridge, cache: dict) -> Optional[dict]:
     if loc:
         return {"lat": loc[0], "lon": loc[1] if loc[1] <= 180 else loc[1] - 360, "elev": loc[2], "source": "indi"}
     s = cache.get("site")
-    return {**s, "source": "cache"} if s else None
+    if s:
+        return {**s, "source": "cache"}
+    return sito_kstars()
+
+
+def sito_kstars(cfg: Optional[Path] = None) -> Optional[dict]:
+    """Posizione scelta in KStars (~/.config/kstarsrc, [Location]): serve a
+    pianificare anche a Ekos/INDI spenti, prima che la cache esista."""
+    cfg = cfg or Path.home() / ".config/kstarsrc"
+    try:
+        testo = cfg.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    val: dict[str, float] = {}
+    dentro = False
+    for riga in testo.splitlines():
+        riga = riga.strip()
+        if riga.startswith("["):
+            dentro = riga == "[Location]"
+            continue
+        if dentro and "=" in riga:
+            k, v = riga.split("=", 1)
+            try:
+                val[k.strip()] = float(v.strip())
+            except ValueError:
+                pass
+    if "Latitude" not in val or "Longitude" not in val:
+        return None
+    lon = val["Longitude"]
+    return {"lat": val["Latitude"], "lon": lon - 360 if lon > 180 else lon,
+            "elev": val.get("Elevation", 0.0), "source": "kstars"}
 
 
 async def _rig(bridge: Bridge, cache: dict) -> dict:
@@ -205,6 +235,8 @@ def calcola(ogg: list[dict], lat: float, lon: float, rig: dict, now: float,
             "size_arcmin": [o["a"], o["b"]], "usable_hours": round(float(ore[i]), 1),
             "max_alt": round(float(alt_max[i]), 1), "best_time": float(ts[i_max[i]]),
             "above_from": float(ts[idx[0]]), "above_to": float(ts[idx[-1]] + passo),
+            # già fotografabile adesso: è buio e l'oggetto è sopra min_alt
+            "up_now": bool(win["start"] <= now < win["end"] and sopra[i][0]),
             "moon_sep": round(float(sep[i]), 1),
             "fov_fill": None if fill is None else round(float(fill), 2),
             "score": round(float(score), 1),
