@@ -261,3 +261,55 @@ def livestack_nuovo(target: str) -> None:
     from ..livestack import LIVESTACK
     LIVESTACK.enabled = True
     LIVESTACK.reset(target)
+
+
+# ---------------------------------------------------------------- partenza
+async def ekos_occupata() -> str | None:
+    """Messaggio se Ekos sta già scattando una sequenza, altrimenti None."""
+    from .capture_ekos import ekos_status
+    try:
+        cap = await ekos_status()
+    except Exception:  # noqa: BLE001
+        return None
+    aj = cap.get("active_job_id")
+    if isinstance(aj, int) and aj >= 0:
+        return (f"Ekos sta già scattando (job {aj + 1} di "
+                f"{cap.get('job_count')}): ferma prima la sequenza")
+    return None
+
+
+def ora_locale(ts: float) -> str:
+    return time.strftime("%H:%M", time.localtime(ts))
+
+
+def leggi_partenza(payload: dict) -> float | None:
+    """start_at del payload se è nel futuro (oltre 5 s), altrimenti None."""
+    from fastapi import HTTPException
+    v = payload.get("start_at")
+    if v is None:
+        return None
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="start_at: secondi epoch") from None
+    if v > time.time() + 86400:
+        raise HTTPException(status_code=400, detail="start_at oltre 24 ore")
+    return v if v > time.time() + 5 else None
+
+
+def prepara_attesa(run: dict, start_at: float) -> None:
+    run["start_at"] = start_at
+    run["phases"].insert(0, {"name": "wait_start", "status": "pending", "started_at": None,
+                             "ended_at": None, "msg": f"partenza alle {ora_locale(start_at)}"})
+
+
+async def attendi_partenza(run: dict, start_at: float) -> bool:
+    """Aspetta l'orario di partenza; False se nel frattempo arriva l'abort."""
+    while True:
+        if run["status"] == "aborting":
+            return False
+        resto = start_at - time.time()
+        if resto <= 0:
+            return True
+        await asyncio.sleep(min(15.0, resto))
+

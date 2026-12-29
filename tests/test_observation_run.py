@@ -295,3 +295,81 @@ async def test_cooling_starts_with_the_goto_and_livestack_restarts(fast, monkeyp
     nomi = [s[1] for s in bridge.indi.sent]
     assert nomi.index("CCD_TEMPERATURE") < nomi.index("EQUATORIAL_EOD_COORD")
     assert ("IC 342", "L-Pro") not in LIVESTACK.stacks and LIVESTACK.baseline >= prima
+
+
+def _avvio_rapido(monkeypatch, ekos_attiva=-1):
+    async def ok(*a, **k):
+        return {"ok": True, "started": True}
+    stati = iter([1, 4, 7, 4, 1])
+
+    async def stato_align():
+        return next(stati, 1)
+
+    async def log_align():
+        return "Target is within acceptable range."
+
+    async def niente():
+        return None
+
+    async def cap_status():
+        return {"job_count": 3, "active_job_id": ekos_attiva}
+    monkeypatch.setattr(align, "ekos_capture_and_solve", ok)
+    monkeypatch.setattr(oe, "align_status", stato_align)
+    monkeypatch.setattr(oe, "align_last_log", log_align)
+    monkeypatch.setattr(oe, "align_solution", niente)
+    monkeypatch.setattr(capture_ekos, "ekos_run", ok)
+    monkeypatch.setattr(capture_ekos, "ekos_status", cap_status)
+    monkeypatch.setattr(capture_ekos, "_read_ekos_capture_settings", lambda _id: {"fits_dir": "/x"})
+    monkeypatch.setattr(capture_ekos, "_read_active_train_id", lambda: 1)
+
+
+async def test_scheduled_start_waits_then_runs(fast, monkeypatch):
+    import time as _t
+    _avvio_rapido(monkeypatch)
+    bridge = FakeBridge(["Ok", "Busy", "Ok"])
+    payload = _payload(start_at=_t.time() + 0.3)
+    run = _start(payload, bridge)
+    oe.prepara_attesa(run, payload["start_at"])
+    assert run["phases"][0]["name"] == "wait_start"
+    task = asyncio.create_task(observation._run_observation(bridge, run))
+    await asyncio.sleep(0)
+    assert run["current_phase"] == "wait_start" and not bridge.indi.sent   # nessun comando prima dell'ora
+    await task
+    assert run["status"] == "done", run["error"]
+    assert run["phases"][0]["status"] == "done"
+    assert any(s[1] == "EQUATORIAL_EOD_COORD" for s in bridge.indi.sent)
+
+
+async def test_scheduled_start_can_be_aborted_while_waiting(fast, monkeypatch):
+    import time as _t
+    _avvio_rapido(monkeypatch)
+    bridge = FakeBridge(["Ok"])
+    run = _start(_payload(), bridge)
+    oe.prepara_attesa(run, _t.time() + 3600)
+    task = asyncio.create_task(observation._run_observation(bridge, run))
+    await asyncio.sleep(0)
+    run["status"] = "aborting"
+    await task
+    assert run["status"] == "aborted" and not bridge.indi.sent
+
+
+async def test_scheduled_start_does_not_break_a_running_sequence(fast, monkeypatch):
+    import time as _t
+    _avvio_rapido(monkeypatch, ekos_attiva=1)
+    bridge = FakeBridge(["Ok"])
+    run = _start(_payload(), bridge)
+    oe.prepara_attesa(run, _t.time() + 0.2)
+    await observation._run_observation(bridge, run)
+    assert run["status"] == "failed" and "Ekos sta già scattando" in run["error"]
+    assert not bridge.indi.sent
+
+
+def test_start_at_validation():
+    import time as _t
+    from fastapi import HTTPException
+    assert oe.leggi_partenza({}) is None
+    assert oe.leggi_partenza({"start_at": _t.time() - 60}) is None      # già passato: subito
+    assert oe.leggi_partenza({"start_at": _t.time() + 600}) is not None
+    for bad in ("domani", _t.time() + 2 * 86400):
+        with pytest.raises(HTTPException):
+            oe.leggi_partenza({"start_at": bad})

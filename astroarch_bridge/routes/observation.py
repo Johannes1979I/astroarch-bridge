@@ -125,6 +125,9 @@ async def run(payload: dict = Body(...), bridge: Bridge = Depends(get_bridge)) -
       do_guide_calibrate: bool default false (solo se non già calibrato)
       do_guide_start: bool default true
       use_ekos_capture: bool default true (altrimenti DIRECT)
+      start_at: float opzionale (epoch s, max 24 h) - partenza programmata: la
+        sessione aspetta nella fase wait_start; il controllo "Ekos sta già
+        scattando" si fa all'orario di partenza
       livestack: bool default false - live stack azzerato all'avvio delle pose
       cool_early: bool default true - se i job hanno temperatureC il sensore
         comincia a raffreddarsi già durante il GOTO
@@ -136,22 +139,18 @@ async def run(payload: dict = Body(...), bridge: Bridge = Depends(get_bridge)) -
         raise HTTPException(status_code=400,
                             detail="target_name o (ra_hours, dec_deg) richiesti")
 
+    start_at = oe.leggi_partenza(payload)
     # Un GOTO in mezzo a una sequenza di Ekos rovina le pose in corso (e
-    # ekos_run svuoterebbe la coda): si rifiuta, salvo force=true.
-    if not payload.get("force"):
-        from .capture_ekos import ekos_status
-        try:
-            cap = await ekos_status()
-        except Exception:
-            cap = {}
-        aj = cap.get("active_job_id")
-        if isinstance(aj, int) and aj >= 0:
-            raise HTTPException(
-                status_code=409,
-                detail=(f"Ekos sta già scattando (job {aj + 1} di "
-                        f"{cap.get('job_count')}): ferma prima la sequenza"))
+    # ekos_run svuoterebbe la coda): si rifiuta, salvo force=true. Con la
+    # partenza programmata il controllo si fa all'orario di partenza.
+    if not payload.get("force") and start_at is None:
+        msg = await oe.ekos_occupata()
+        if msg:
+            raise HTTPException(status_code=409, detail=msg)
 
     run = _new_run(target)
+    if start_at is not None:
+        oe.prepara_attesa(run, start_at)
     run["payload"] = dict(payload)
     if ra is not None: run["ra_hours"] = float(ra)
     if dec is not None: run["dec_deg"] = float(dec)
@@ -165,6 +164,8 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
     payload = run["payload"]
 
     try:
+        if run.get("start_at") and not await _attendi(run):
+            return
         # 1. Resolve target
         _start_phase(run, "resolve_target")
         if run["target_name"] and (run["ra_hours"] is None or run["dec_deg"] is None):
@@ -418,6 +419,24 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
         run["error"] = f"unexpected: {e}"
     finally:
         run["current_phase"] = None
+
+
+async def _attendi(run: dict) -> bool:
+    """Partenza programmata: aspetta, poi ricontrolla che Ekos sia libero."""
+    _start_phase(run, "wait_start")["msg"] = f"partenza alle {oe.ora_locale(run['start_at'])}"
+    if not await oe.attendi_partenza(run, run["start_at"]):
+        _aborted(run)
+        return False
+    occupata = None if run["payload"].get("force") else await oe.ekos_occupata()
+    altra = next((r for r in _RUNS.values() if r is not run and r["status"] in ("running", "aborting")
+                  and r.get("current_phase") not in (None, "wait_start")), None)
+    if occupata or altra:
+        msg = occupata or f"un'altra sessione è in corso ({altra['target_name']}): non parto"
+        _end_phase(run, "wait_start", False, msg)
+        run["status"], run["error"] = "failed", msg
+        return False
+    _end_phase(run, "wait_start", True, f"partita alle {oe.ora_locale(time.time())}")
+    return True
 
 
 def _aborted(run: dict) -> bool:
