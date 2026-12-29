@@ -220,6 +220,8 @@ Tempi massimi regolabili: `slew_timeout` (300 s), `align_timeout` (600 s),
   oggetti fotografabili subito; `above_from` è l'ora in cui superano
   `min_alt` col buio. Se INDI non ha mai dato la posizione, il piano usa
   quella scelta in KStars (`kstarsrc`, `[Location]`).
+- Ogni oggetto del piano ha la sua **costellazione** (`constellation`:
+  sigla IAU e nome italiano, confini IAU via astropy) (v0.13.2).
 
 ## API surface
 

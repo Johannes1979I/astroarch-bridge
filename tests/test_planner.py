@@ -158,3 +158,15 @@ def test_site_falls_back_to_kstars_location(tmp_path):
     assert planner.sito_kstars(tmp_path / "manca") is None
     rc.write_text("[Location]\nCityName=Roma\n", encoding="utf-8")
     assert planner.sito_kstars(rc) is None
+
+
+def test_constellation_of_each_object_in_italian():
+    from astroarch_bridge.sky.costellazioni import NOMI_IT, costellazioni
+    assert len(NOMI_IT) == 88
+    c = costellazioni([10.6848, 83.8187, 38.173], [41.2691, -5.3897, 61.4569])
+    assert [x["abbr"] for x in c] == ["And", "Ori", "Cas"]
+    assert c[1]["name"] == "Orione" and c[2]["name"] == "Cassiopea"
+    assert costellazioni([], []) == []
+    ogg = [_obj("M 31", "galassie", 8, 10.6848, 41.2691, 4.3, 177.8)]
+    out = planner.calcola(ogg, LAT, LON, RIG, time.mktime((2026, 12, 29, 17, 0, 0, 0, 0, -1)))
+    assert out["categories"][0]["objects"][0]["constellation"] == {"abbr": "And", "name": "Andromeda"}
