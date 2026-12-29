@@ -273,11 +273,9 @@ def _read_ekos_dither_settings() -> dict:
       DitherPixels → amount      (default 3.0 — quanto sposta in pixel)
       DitherSettle → settle_time (default 10.0 — secondi MINIMI di settling)
 
-    NB: NON usiamo `DitherThreshold` come settle_pixels: in Ekos quella chiave
-    è la soglia di errore guida sopra la quale Ekos halt/alerta — semantica
-    diversa dal `settle.pixels` di PHD2 (RMS max tollerata in settling).
-    Per `settle_pixels` lasciamo il default 1.5 (ragionevole per la maggior
-    parte dei setup); l'app può ancora forzare un override via job."""
+      DitherThreshold → settle_pixels (la passa Ekos stesso a PHD2 come
+                        `settle.pixels`; con 1.5 fissi l'assestamento
+                        falliva dove l'utente aveva scelto 5)"""
     cfg = Path.home() / ".config/kstarsrc"
     out = {}
     if not cfg.exists():
@@ -298,6 +296,9 @@ def _read_ekos_dither_settings() -> dict:
                 except ValueError: pass
             elif k == "DitherSettle":
                 try: out["settle_time"] = float(v)
+                except ValueError: pass
+            elif k == "DitherThreshold":
+                try: out["settle_pixels"] = float(v)
                 except ValueError: pass
     except Exception as e:
         _logger.warning("cannot read Ekos dither settings: %s", e)
@@ -783,6 +784,8 @@ async def ekos_run(payload: dict = Body(...), bridge: Bridge = Depends(get_bridg
         _auto_dither_state["amount"] = float(ekos_dither["amount"])
     if ekos_dither.get("settle_time") is not None:
         _auto_dither_state["settle_time"] = float(ekos_dither["settle_time"])
+    if ekos_dither.get("settle_pixels") is not None:
+        _auto_dither_state["settle_pixels"] = float(ekos_dither["settle_pixels"])
     # v0.3.6 default frequency: legge GuideDitherPerJobFrequency da [Capture] kstarsrc
     cfg_kstars = Path.home() / ".config/kstarsrc"
     if cfg_kstars.exists():
@@ -913,6 +916,8 @@ async def ekos_start_existing(
         _auto_dither_state["amount"] = float(ekos_dither["amount"])
     if ekos_dither.get("settle_time") is not None:
         _auto_dither_state["settle_time"] = float(ekos_dither["settle_time"])
+    if ekos_dither.get("settle_pixels") is not None:
+        _auto_dither_state["settle_pixels"] = float(ekos_dither["settle_pixels"])
     # frequency: GuideDitherPerJobFrequency da [Capture] (come /ekos_run)
     cfg_kstars = Path.home() / ".config/kstarsrc"
     if cfg_kstars.exists():
@@ -1038,6 +1043,8 @@ async def auto_dither_arm(
         _auto_dither_state["amount"] = float(ekos_dither["amount"])
     if ekos_dither.get("settle_time") is not None:
         _auto_dither_state["settle_time"] = float(ekos_dither["settle_time"])
+    if ekos_dither.get("settle_pixels") is not None:
+        _auto_dither_state["settle_pixels"] = float(ekos_dither["settle_pixels"])
     await _start_auto_dither(bridge, train)
     return {
         "ok": True, "enabled": True, "train": train,
@@ -1086,6 +1093,9 @@ async def ekos_dither_settings() -> dict:
                     except ValueError: pass
                 elif k == "DitherSettle":
                     try: out["settle_time"] = float(v)
+                    except ValueError: pass
+                elif k == "DitherThreshold":
+                    try: out["settle_pixels"] = float(v)
                     except ValueError: pass
                 elif k == "DitherEnabled":
                     out["dither_enabled"] = v.lower() in ("true", "1")

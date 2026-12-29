@@ -63,7 +63,12 @@ def carica(runs: dict, file: Path) -> int:
 
 
 def ultima(runs: dict) -> Optional[dict]:
-    return max(runs.values(), key=lambda r: r.get("created_at") or 0, default=None)
+    """La sessione più recente; None se l'utente l'ha tolta (dismiss).
+
+    Non si ripiega sulla precedente: tolta l'ultima, la scheda «riprendi»
+    deve sparire, non mostrare una sessione più vecchia."""
+    r = max(runs.values(), key=lambda r: r.get("created_at") or 0, default=None)
+    return None if r is None or r.get("dismissed") else r
 
 
 async def _ciclo(runs: dict, file: Path) -> None:

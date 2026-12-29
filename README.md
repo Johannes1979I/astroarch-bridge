@@ -229,6 +229,27 @@ Tempi massimi regolabili: `slew_timeout` (300 s), `align_timeout` (600 s),
   sessione rimasta a metà risulta `failed` con `interrupted: true` e il motivo.
   `GET /api/observation/last` dà la sessione più recente (da qualunque
   client: app, visore), così l'app la ritrova anche se è stata chiusa.
+- **Calibrazione PHD2 e sessioni da chiudere** (v0.14.1): la fase
+  `guide_calibrate` cancellava la calibrazione con un parametro che PHD2
+  rifiuta (`"Both"` invece di `{"which": "both"}`), così la calibrazione non
+  partiva mai; ora parte, e se la guida era rimasta accesa la ferma prima.
+  Il client PHD2 chiude subito (con il motivo) le richieste che PHD2 rifiuta
+  con id null. `POST /api/observation/{id}/abort` su una sessione già finita
+  non la lascia più `aborting` per sempre; `POST /api/observation/{id}/dismiss`
+  la toglie da `/last` (l'app non la ripropone) e, se è in corso, la annulla.
+- **Guida PHD2 tutta automatica** (v0.14.1, `phd2/guida.py`, usata dalla sessione
+  e dalla schermata Guida): apre PHD2 se è chiuso, collega camera e montatura,
+  sceglie la stella, calibra se serve, riaggancia una stella nuova dopo la
+  calibrazione (altrimenti PHD2 tiene il punto di partenza, a decine di pixel) e
+  aspetta un assestamento **riuscito**, con la tolleranza impostata in Ekos.
+  Stella persa: riprova fino a 3 volte, poi si ferma e dice perché; non parte
+  mai con le pose senza guida.
+- **Dati di guida corretti** (v0.14.1): errori e RMS in arcosecondi quando la
+  scala è nota (`units`), avanzamento di calibrazione e assestamento, ultimo
+  avviso, esito dell'ultimo avvio (`job`). `/api/guide/start` e `/calibrate`
+  rispondono subito e lavorano in sottofondo; `/dither` riporta l'esito vero.
+  Nuovi: `GET /api/guide/history`, `GET /api/guide/settings`,
+  `POST /api/guide/exposure`.
 - Ogni oggetto del piano ha la sua **costellazione** (`constellation`:
   sigla IAU e nome italiano, confini IAU via astropy) (v0.13.2).
 
@@ -253,7 +274,7 @@ align/     status, solve, ekos_full_status, ekos_capture_and_solve,
 capture/   ekos_alive, ekos_run, ekos_status, ekos_abort,
            ekos_clear, ekos_user_settings, preview_esq
 notify/    push, recent   (offline alerts from external tools)
-observation/  run, status, abort   (full pre-flight orchestrator)
+observation/  run, status, abort, dismiss, last   (full pre-flight orchestrator)
 planner/   tonight   (recommended targets for the night, by category)
 livestack/ status, image, reset, enable   (live stack of Ekos lights)
 files/     recent, preview, delete, disk_usage

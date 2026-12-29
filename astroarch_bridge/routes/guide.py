@@ -10,6 +10,7 @@ from ..auth import require_token
 from ..dbus_session import KSTARS_NOT_RUNNING, kstars_call_allowed, with_session_bus
 from ..deps import Bridge, get_bridge
 from ..phd2.client import Phd2RpcError
+from ..phd2.guida import assestamento
 
 router = APIRouter(prefix="/api/guide", tags=["guide"], dependencies=[Depends(require_token)])
 _logger = logging.getLogger("astroarch_bridge.guide")
@@ -72,31 +73,6 @@ async def status(bridge: Bridge = Depends(get_bridge)) -> dict:
     }
 
 
-@router.post("/start")
-async def start(
-    payload: dict = Body(default={}),
-    bridge: Bridge = Depends(get_bridge),
-) -> dict:
-    try:
-        result = await bridge.phd2.start_guiding(
-            settle_pixels=float(payload.get("settle_pixels", 1.5)),
-            settle_time=float(payload.get("settle_time", 10.0)),
-            settle_timeout=float(payload.get("settle_timeout", 60.0)),
-        )
-    except Exception as e:
-        raise _phd2_http_error("start_guiding", e)
-    return {"ok": True, "result": result}
-
-
-@router.post("/stop")
-async def stop(bridge: Bridge = Depends(get_bridge)) -> dict:
-    try:
-        await bridge.phd2.stop_capture()
-    except Exception as e:
-        raise _phd2_http_error("stop", e)
-    return {"ok": True}
-
-
 @router.post("/dither")
 async def dither(
     payload: dict = Body(default={}),
@@ -110,13 +86,18 @@ async def dither(
     senza trail. Parametri settle presi dal payload (l'app passa i valori
     configurati in Ekos/PHD2: amount 5px, settle_time 30s, ecc.).
     """
-    import asyncio
     import time as _time
-    amount = float(payload.get("amount", 3.0))
+    from .capture_ekos import _read_ekos_dither_settings
+    ampiezza = payload.get("amount")
+    if ampiezza is None:
+        ampiezza = _read_ekos_dither_settings().get("amount")
+    amount = float(ampiezza if ampiezza is not None else 3.0)
     ra_only = bool(payload.get("ra_only", False))
-    settle_pixels = float(payload.get("settle_pixels", 1.5))
-    settle_time = float(payload.get("settle_time", 10.0))
-    settle_timeout = float(payload.get("settle_timeout", 60.0))
+    base = assestamento()       # quella scelta in Ekos, se il client non la dà
+    settle_pixels = float(payload.get("settle_pixels", base["pixels"]))
+    settle_time = float(payload.get("settle_time", base["time"]))
+    settle_timeout = float(payload.get("settle_timeout", base["timeout"]))
+    prima = int(bridge.phd2.live.get("settle_seq") or 0)
     wait = bool(payload.get("wait", True))
     try:
         result = await bridge.phd2.dither(
@@ -131,21 +112,15 @@ async def dither(
 
     settled = None
     if wait:
-        # Aspetta Settling=True (max 5s) poi Settling=False (max settle_timeout+5)
+        # L'esito arriva con SettleDone: Status 0 = riuscito. Prima contava
+        # solo la fine dell'assestamento, anche se era fallito.
         t0 = _time.monotonic()
-        while _time.monotonic() - t0 < 5.0:
-            if bridge.phd2.live.get("settling") is True:
-                break
-            await asyncio.sleep(0.2)
-        t1 = _time.monotonic()
-        max_wait = settle_timeout + 5.0
-        settled = True
-        while _time.monotonic() - t1 < max_wait:
-            if bridge.phd2.live.get("settling") is not True:
+        settled = False
+        while _time.monotonic() - t0 < settle_timeout + 5.0:
+            if int(bridge.phd2.live.get("settle_seq") or 0) > prima:
+                settled = bool(bridge.phd2.live.get("settle_ok"))
                 break
             await asyncio.sleep(0.3)
-        else:
-            settled = False  # timeout
     return {"ok": True, "result": result, "settled": settled}
 
 
@@ -210,52 +185,6 @@ async def pause(
     return {"ok": True}
 
 
-@router.post("/find_star")
-async def find_star(bridge: Bridge = Depends(get_bridge)) -> dict:
-    try:
-        r = await bridge.phd2.call("find_star", timeout=30.0)
-    except Exception as e:
-        raise _phd2_http_error("find_star", e)
-    return {"ok": True, "result": r}
-
-
-@router.post("/calibrate")
-async def calibrate(bridge: Bridge = Depends(get_bridge)) -> dict:
-    """Avvia calibration completa: clear cal → loop una volta per essere
-    sicuri che ci sia un frame fresco → guide(recalibrate=True).
-
-    Bug fix v0.2.25: prima si chiamava direttamente `guide` senza alcun
-    timeout esteso, e PHD2 a volte impiegava >10s a rispondere
-    all'acknowledgment se la sua stato interno era in transizione
-    (Looping/Stopped/Selected). Risultato: asyncio.TimeoutError →
-    Internal Server Error 500 visibile in app.
-    Adesso:
-      - log esplicito di ogni step
-      - timeout esteso a 30s (l'acknowledgment di "guide" deve essere
-        comunque rapido ma diamo margine)
-      - errori mappati a 504/422/503 con detail leggibili
-    """
-    _logger.info("calibrate: clearing calibration (Both)")
-    try:
-        await bridge.phd2.call("clear_calibration", "Both", timeout=10.0)
-    except Exception as e:
-        raise _phd2_http_error("calibrate (clear_calibration)", e)
-
-    # Piccola pausa: PHD2 ha bisogno di un attimo per processare il clear
-    # prima di poter accettare un nuovo guide command.
-    await asyncio.sleep(0.5)
-
-    _logger.info("calibrate: triggering guide(recalibrate=True)")
-    try:
-        await bridge.phd2.call("guide", {
-            "settle": {"pixels": 1.5, "time": 10.0, "timeout": 60.0},
-            "recalibrate": True,
-        }, timeout=30.0)
-    except Exception as e:
-        raise _phd2_http_error("calibrate (guide)", e)
-    return {"ok": True}
-
-
 @router.get("/profile")
 async def profile(bridge: Bridge = Depends(get_bridge)) -> dict:
     """Restituisce info su profilo guide attivo (camera, mount, scope)."""
@@ -281,7 +210,7 @@ async def profile(bridge: Bridge = Depends(get_bridge)) -> dict:
 
 @router.get("/star_image")
 async def star_image(
-    fmt: str = "json", size: int = 0,
+    fmt: str = "json", size: int = 61,
     bridge: Bridge = Depends(get_bridge),
 ):
     """Ritorna l'immagine del riquadro intorno alla stella di guida di PHD2.
@@ -298,7 +227,8 @@ async def star_image(
 
     Query:
       fmt:  "json" (default, ritorna anche PNG in base64) o "png" (binary)
-      size: opzionale, suggerimento dimensione (ignorato da PHD2 di solito)
+      size: lato del ritaglio in pixel (minimo 15, che è anche quello che
+            PHD2 usa da solo: troppo stretto per vedere la stella)
     """
     import base64
     import io
@@ -309,7 +239,7 @@ async def star_image(
 
     params: list = []
     if size > 0:
-        params = [size]
+        params = [max(15, size)]
     try:
         res = await bridge.phd2.call("get_star_image", params, timeout=5.0)
     except Phd2RpcError as e:

@@ -24,6 +24,7 @@ from ..auth import require_token
 from ..deps import Bridge, get_bridge
 from ._roles import resolve_device
 from . import _observation_ekos as oe
+from ._observation_guide import ANNULLATA, fasi_guida
 from .. import run_store
 
 router = APIRouter(prefix="/api/observation", tags=["observation"],
@@ -102,8 +103,26 @@ async def abort_run(run_id: str) -> dict:
     run = _RUNS.get(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="run not found")
-    run["status"] = "aborting"
-    return {"ok": True}
+    # Solo una sessione ancora in corso ha un processo che legge "aborting":
+    # su una finita (failed/done/aborted) restava "aborting" per sempre e
+    # l'app la mostrava ancora in corso, senza modo di chiuderla.
+    if run["status"] == "running":
+        run["status"] = "aborting"
+    return {"ok": True, "status": run["status"]}
+
+
+@router.post("/{run_id}/dismiss")
+async def dismiss_run(run_id: str) -> dict:
+    """Toglie la sessione dalle schede «riprendi» dell'app (/last non la dà più).
+
+    Se è ancora in corso viene anche annullata. Resta leggibile per id."""
+    run = _RUNS.get(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="run not found")
+    if run["status"] == "running":
+        run["status"] = "aborting"
+    run["dismissed"] = True
+    return {"ok": True, "status": run["status"]}
 
 
 @router.post("/run")
@@ -301,97 +320,12 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
 
         if _aborted(run): return
 
-        # 7. Guide calibrate (opzionale)
-        if payload.get("do_guide_calibrate", False):
-            _start_phase(run, "guide_calibrate")
-            try:
-                if bridge.phd2.state != "connected":
-                    _end_phase(run, "guide_calibrate", False, "PHD2 non connesso")
-                else:
-                    await bridge.phd2.call("clear_calibration", "Both", timeout=5.0)
-                    await bridge.phd2.call("guide", {
-                        "settle": {"pixels": 1.5, "time": 10.0, "timeout": 60.0},
-                        "recalibrate": True,
-                    }, timeout=15.0)
-                    # Aspetta che esca da Calibrating: con pose di guida da 4 s
-                    # la calibrazione dell'EQ8 dura circa 4 minuti, più la
-                    # scelta della stella
-                    cal_timeout = float(payload.get("guide_cal_timeout", 600))
-                    deadline = time.time() + cal_timeout
-                    guiding = False
-                    # Subito dopo "guide" lo stato letto può essere ancora
-                    # "Stopped" (es. PHD2 fermato prima del GOTO): non è un errore
-                    t_cal = time.time()
-                    while time.time() < deadline:
-                        if _aborted(run): return
-                        st = bridge.phd2.live.get("app_state")
-                        if st == "Guiding":
-                            guiding = True
-                            break
-                        if st == "Stopped" and time.time() - t_cal > 20:
-                            _end_phase(run, "guide_calibrate", False,
-                                       "calibration interrotta (Stopped)")
-                            run["status"] = "failed"; run["error"] = "guide cal stopped"; return
-                        await asyncio.sleep(2)
-                    if not guiding:
-                        _end_phase(run, "guide_calibrate", False,
-                                   f"calibrazione non conclusa in {int(cal_timeout // 60)} min")
-                        run["status"] = "failed"; run["error"] = "guide cal timeout"; return
-                    _end_phase(run, "guide_calibrate", True, "calibration ok")
-            except Exception as e:
-                _end_phase(run, "guide_calibrate", False, f"{e}")
-                run["status"] = "failed"; run["error"] = "guide cal failed"; return
-        else:
-            _end_phase(run, "guide_calibrate", True, "skipped", skipped=True)
-
-        if _aborted(run): return
-
-        # 8. Guide start
-        if payload.get("do_guide_start", True):
-            _start_phase(run, "guide_start")
-            try:
-                if bridge.phd2.state != "connected":
-                    _end_phase(run, "guide_start", False, "PHD2 non connesso (skip)",
-                               skipped=True)
-                else:
-                    msg = "guiding attivo"
-                    if bridge.phd2.live.get("app_state") != "Guiding":
-                        await bridge.phd2.call("guide", {
-                            "settle": {"pixels": 1.5, "time": 10.0, "timeout": 90.0},
-                            "recalibrate": False,
-                        }, timeout=15.0)
-                        # Aspetta settled. Se PHD2 non è calibrato, "guide"
-                        # calibra prima: serve il tempo della calibrazione.
-                        attesa = 180.0
-                        if not bridge.phd2.live.get("calibrated"):
-                            attesa += float(payload.get("guide_cal_timeout", 600))
-                        deadline = time.time() + attesa
-                        settled = False
-                        while time.time() < deadline:
-                            if _aborted(run): return
-                            st = bridge.phd2.live.get("app_state")
-                            settling = bridge.phd2.live.get("settling")
-                            if st == "Guiding" and not settling:
-                                settled = True
-                                break
-                            await asyncio.sleep(2)
-                        if not settled:
-                            st = bridge.phd2.live.get("app_state")
-                            if st != "Guiding":
-                                _end_phase(run, "guide_start", False,
-                                           f"PHD2 non è in guida (stato {st})")
-                                run["status"] = "failed"; run["error"] = "guide not started"
-                                return
-                            msg = (f"guiding attivo (assestamento non confermato in "
-                                   f"{int(attesa // 60)} min)")
-                    _end_phase(run, "guide_start", True, msg)
-            except Exception as e:
-                _end_phase(run, "guide_start", False, f"{e}")
-                run["status"] = "failed"; run["error"] = "guide start failed"; return
-        else:
-            _end_phase(run, "guide_start", True, "skipped", skipped=True)
-
-        if _aborted(run): return
+        # 7-8. Calibrazione e guida PHD2: si va avanti solo con la guida
+        # agganciata davvero (routes/_observation_guide.py)
+        esito = await fasi_guida(bridge, run, _start_phase, _end_phase)
+        if esito == ANNULLATA:
+            _aborted(run); return
+        if not esito or _aborted(run): return
 
         # 9. Capture load + start (via Ekos): stessa strada di
         # /api/capture/ekos_run, quindi cartella e nome file sono quelli
@@ -443,6 +377,11 @@ async def _attendi(run: dict) -> bool:
 def _aborted(run: dict) -> bool:
     if run["status"] == "aborting":
         run["status"] = "aborted"
+        # la fase in corso non resta "running" (l'app la mostrava ancora attiva)
+        for p in run["phases"]:
+            if p["status"] == "running":
+                p.update(status="failed", msg="annullata", ended_at=time.time())
+        run["current_phase"] = None
         return True
     return False
 
@@ -517,7 +456,9 @@ async def _ekos_autofocus(run: dict) -> tuple[bool, str]:
     from .focuser_ekos import ekos_start
     payload = run["payload"]
     try:
-        await ekos_start({})
+        # Senza la selezione automatica Ekos Focus aspetta che qualcuno
+        # tocchi una stella sul desktop, e dopo 45 s rinuncia.
+        await ekos_start({"auto_star": payload.get("af_auto_star", True)})
     except HTTPException as e:
         return False, f"Ekos Focus non è partito: {e.detail}"
     except Exception as e:

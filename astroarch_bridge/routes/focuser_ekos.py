@@ -261,6 +261,7 @@ async def ekos_start(payload: dict = Body(default={})) -> dict:
       tolerance: float
       binning: [x, y]
       filter: str
+      auto_star: bool (Ekos sceglie da solo la stella)
     """
     from .capture_ekos import _dbus_call, EKOS_DBUS_SERVICE
     focus_path = "/KStars/Ekos/Focus"
@@ -294,6 +295,12 @@ async def ekos_start(payload: dict = Body(default={})) -> dict:
         await _dbus_call(EKOS_DBUS_SERVICE, focus_path,
             "org.kde.kstars.Ekos.Focus.setBinning",
             str(int(bx)), str(int(by)), train)
+    if payload.get("auto_star") is not None:
+        rc, raw = await _dbus_call(EKOS_DBUS_SERVICE, focus_path,
+            "org.kde.kstars.Ekos.Focus.setAutoStarEnabled",
+            "true" if payload["auto_star"] else "false", train)
+        if rc != 0:      # KStars vecchio: si prova lo stesso
+            logger.warning("setAutoStarEnabled non riuscita: %s", raw)
     if payload.get("filter"):
         await _dbus_call(EKOS_DBUS_SERVICE, focus_path,
             "org.kde.kstars.Ekos.Focus.setFilter",

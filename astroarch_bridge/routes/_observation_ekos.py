@@ -311,5 +311,5 @@ async def attendi_partenza(run: dict, start_at: float) -> bool:
         resto = start_at - time.time()
         if resto <= 0:
             return True
-        await asyncio.sleep(min(15.0, resto))
+        await asyncio.sleep(min(2.0, resto))   # l'annullo si sente subito
 
