@@ -32,6 +32,10 @@ from .indi.protocol import IndiEvent, decode_blob
 
 log = logging.getLogger(__name__)
 
+# Messaggi INDI identici e ripetuti: primo richiamo dopo 30 s, poi al massimo uno l'ora
+MSG_REPEAT_FIRST_S = 30.0
+MSG_REPEAT_PERSISTENT_S = 3600.0
+
 
 # Listener: riceve dict serializzabile (evento). Async.
 StateListener = Callable[[dict], Awaitable[None]]
@@ -59,7 +63,7 @@ class StateManager:
         # field the tablet is often asleep exactly when the alert fires.
         self._notifications: list[dict] = []  # cap 50
         # anti-valanga messaggi INDI: (device, testo) -> (ts primo invio, ripetuti)
-        self._msg_seen: dict[tuple[str, str], tuple[float, int]] = {}
+        self._msg_seen: dict[tuple[str, str], tuple[float, int, int]] = {}
         self._phd2_live: dict[str, Any] = {}
         self._connections = ConnectionsView()
         self._last_frame_meta: dict[str, Any] = {}
@@ -327,21 +331,31 @@ class StateManager:
             "timestamp": ev.payload.get("timestamp", ""),
             "ts": time.time(),
         }
-        # Anti-valanga: lo stesso messaggio dallo stesso device entro 30 s non
-        # viene ripetuto all'app (un driver con la seriale morta ne manda
-        # diversi al secondo e seppellisce gli errori veri). Al primo invio
-        # dopo la finestra si dice quante volte e' stato ripetuto.
+        # Anti-valanga: lo stesso messaggio dallo stesso device non viene
+        # ripetuto all'app a raffica (un driver con la seriale morta, o il
+        # Dome Scripting Gateway senza centralina, ne manda uno ogni pochi
+        # secondi e seppellisce gli errori veri). Si inoltra la prima volta,
+        # poi un richiamo dopo 30 s con il numero di ripetizioni; se continua,
+        # al massimo un richiamo l'ora. Un messaggio diverso passa subito.
         key = (msg.get("device", ""), msg.get("message", ""))
         now = msg.get("ts") or time.time()
-        seen = self._msg_seen.get(key)
-        if seen is not None and now - seen[0] < 30.0:
-            self._msg_seen[key] = (seen[0], seen[1] + 1)
-            return
-        if seen is not None and seen[1] > 0:
-            msg["message"] = f'{msg["message"]} (ripetuto {seen[1]} volte)'
-        self._msg_seen[key] = (now, 0)
+        seen = self._msg_seen.get(key)   # (ultimo invio, ripetizioni taciute, invii)
+        if seen is not None:
+            last, hidden, sent = seen
+            window = MSG_REPEAT_FIRST_S if sent <= 1 else MSG_REPEAT_PERSISTENT_S
+            if now - last < window:
+                self._msg_seen[key] = (last, hidden + 1, sent)
+                return
+            if hidden > 0:
+                quiet = "" if sent > 1 else ", nascondo le prossime ripetizioni per 1 ora"
+                msg["message"] = f'{msg["message"]} (ripetuto {hidden} volte{quiet})'
+            # finestra di 1 ora solo finché il messaggio continua ad arrivare a raffica;
+            # un messaggio che torna ogni tanto (nessuna ripetizione taciuta) riparte da 30 s
+            self._msg_seen[key] = (now, 0, sent + 1 if hidden > 0 else 1)
+        else:
+            self._msg_seen[key] = (now, 0, 1)
         if len(self._msg_seen) > 500:
-            cutoff = now - 300.0
+            cutoff = now - 2 * MSG_REPEAT_PERSISTENT_S
             self._msg_seen = {k: v for k, v in self._msg_seen.items() if v[0] > cutoff}
         async with self._lock:
             self._messages.append(msg)
