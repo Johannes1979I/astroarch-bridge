@@ -32,8 +32,8 @@ from .phd2.client import Phd2Client
 from .notify.listener import UdpNotifyListener
 from .routes import (
     align, camera, capture_ekos, eclipse, files, filter_wheel, focuser,
-    focuser_ekos, guide, indi_panel, mount, notify, observation, observatory,
-    scheduler, setup, skymap, system, weather_watcher,
+    focuser_ekos, guide, indi_panel, livestack, mount, notify, observation, observatory,
+    planner, scheduler, setup, skymap, system, weather_watcher,
 )
 from .state import StateManager
 from .webui import mount_web_ui
@@ -58,6 +58,8 @@ CORS_EXPOSE_HEADERS = (
     # guide star image: without these the web client cannot draw the
     # crosshair on the guide star, which is the whole point of that frame.
     "X-Star-X", "X-Star-Y", "X-Frame",
+    # live stack (routes/livestack.py::image)
+    "X-frames", "X-rejected", "X-version",
 )
 
 
@@ -187,10 +189,12 @@ def create_app() -> FastAPI:
             await notify_listener.start()
         if settings.weather_online_enabled:
             await weather.start()
+        await livestack.start(settings.livestack_enabled)
         try:
             yield
         finally:
             log.info("astroarch-bridge shutting down")
+            await livestack.stop()
             await weather.stop()
             await dither_guard.stop()
             await kstars_watch.stop()
@@ -238,7 +242,7 @@ def create_app() -> FastAPI:
               observatory.router, files.router, align.router,
               scheduler.router, setup.router, capture_ekos.router,
               observation.router, skymap.router, eclipse.router,
-              weather_watcher.router):
+              weather_watcher.router, planner.router, livestack.router):
         app.include_router(r)
 
     # WebSocket endpoints

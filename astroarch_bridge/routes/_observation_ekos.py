@@ -201,3 +201,63 @@ async def wait_goto(read: Callable[[], Awaitable[tuple[str | None, float | None,
                 return "failed", ("GOTO non partito: la montatura non si è mossa"
                                   + where)
         await asyncio.sleep(poll)
+
+
+async def bridge_autofocus(bridge: Bridge, payload: dict) -> tuple[bool, str]:
+    """Autofocus interno del bridge (af_engine="bridge", comportamento < 0.12)."""
+    try:
+        from .focuser import _AUTOFOCUS_RUNS, _run_autofocus  # type: ignore
+        from .align import _resolve_primary_camera
+        from ._roles import resolve_device
+        foc = await resolve_device(bridge.state, "focuser", payload.get("focuser_device"))
+        cam = await _resolve_primary_camera(bridge, payload.get("camera_device"))
+        pos_prop = await bridge.state.get_property(foc, "ABS_FOCUS_POSITION")
+        cur = pos_prop["elements"][0].get("value", 0) if pos_prop else 0
+        run_id_af = f"af_{int(time.time() * 1000)}"
+        _AUTOFOCUS_RUNS[run_id_af] = {
+            "id": run_id_af, "focuser": foc, "camera": cam,
+            "step_size": int(payload.get("af_step_size", 50)),
+            "n_steps": int(payload.get("af_n_steps", 9)),
+            "exposure": float(payload.get("af_exposure", 2.0)),
+            "start_pos": int(cur), "samples": [],
+            "best_pos": None, "best_hfr": None,
+            "status": "running", "step_idx": 0, "error": None,
+        }
+        await _run_autofocus(bridge, run_id_af)
+        af = _AUTOFOCUS_RUNS[run_id_af]
+        if af["status"] == "done":
+            return True, f"best pos {af['best_pos']} HFR {af['best_hfr']:.2f}"
+        return False, af.get("error") or "autofocus non completato"
+    except Exception as e:
+        return False, f"errore: {e}"
+
+
+async def raffredda_subito(bridge, jobs: list) -> str:
+    """Accende il raffreddamento alla temperatura più bassa chiesta dai job.
+
+    Ekos aspetterebbe la temperatura solo all'inizio delle pose: così invece il
+    sensore si raffredda durante GOTO, centratura e guida. Non tocca nulla se
+    nessun job chiede una temperatura o se la camera non ha il raffreddamento."""
+    temps = [j.get("temperatureC", j.get("temperature")) for j in jobs]
+    temps = [float(t) for t in temps if isinstance(t, (int, float))]
+    if not temps:
+        return ""
+    t = min(temps)
+    try:
+        from .eclipse import _resolve_camera
+        dev = await _resolve_camera(bridge)
+        if not await bridge.state.get_property(dev, "CCD_TEMPERATURE"):
+            return f"{dev}: nessun raffreddamento"
+        if await bridge.state.get_property(dev, "CCD_COOLER"):
+            await bridge.indi.send_switch(dev, "CCD_COOLER", {"COOLER_ON": True, "COOLER_OFF": False})
+        await bridge.indi.send_number(dev, "CCD_TEMPERATURE", {"CCD_TEMPERATURE_VALUE": t})
+        return f"{dev}: raffreddamento a {t:g} °C avviato"
+    except Exception as e:  # noqa: BLE001
+        return f"raffreddamento non avviato: {e}"
+
+
+def livestack_nuovo(target: str) -> None:
+    """Live stack da zero per l'oggetto: entrano solo le pose salvate da adesso."""
+    from ..livestack import LIVESTACK
+    LIVESTACK.enabled = True
+    LIVESTACK.reset(target)

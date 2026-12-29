@@ -125,6 +125,9 @@ async def run(payload: dict = Body(...), bridge: Bridge = Depends(get_bridge)) -
       do_guide_calibrate: bool default false (solo se non già calibrato)
       do_guide_start: bool default true
       use_ekos_capture: bool default true (altrimenti DIRECT)
+      livestack: bool default false - live stack azzerato all'avvio delle pose
+      cool_early: bool default true - se i job hanno temperatureC il sensore
+        comincia a raffreddarsi già durante il GOTO
     """
     target = payload.get("target_name")
     ra = payload.get("ra_hours")
@@ -207,6 +210,9 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
                 _end_phase(run, "slew", False,
                            "montatura parcheggiata: togli il park prima di avviare")
                 run["status"] = "failed"; run["error"] = "mount parked"; return
+            # il sensore si raffredda mentre la montatura punta e centra
+            if payload.get("cool_early", True) and payload.get("jobs"):
+                run["cooling"] = await oe.raffredda_subito(bridge, payload["jobs"])
             # PHD2 in guida durante un GOTO inseguirebbe la stella che scappa
             # (impulsi a vuoto, poi "stella persa"): va fermato prima. La
             # fase guide_start la riavvia sul nuovo campo, la calibrazione resta.
@@ -281,7 +287,7 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
         if payload.get("do_autofocus", False):
             _start_phase(run, "autofocus")
             if payload.get("af_engine") == "bridge":
-                ok, msg = await _bridge_autofocus(bridge, payload)
+                ok, msg = await oe.bridge_autofocus(bridge, payload)
             else:
                 ok, msg = await _ekos_autofocus(run)
             if run["status"] == "aborting":
@@ -392,6 +398,8 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
         if jobs:
             _start_phase(run, "capture_load")
             if payload.get("use_ekos_capture", True):
+                if payload.get("livestack"):      # live stack da zero per questo oggetto
+                    oe.livestack_nuovo(run["target_name"] or payload.get("target") or "Observation")
                 ok = await _ekos_capture(bridge, run, jobs)
                 if not ok:
                     run["status"] = "failed"; return
@@ -508,34 +516,6 @@ async def _ekos_autofocus(run: dict) -> tuple[bool, str]:
         "timeout": f"autofocus Ekos non finito in {int(timeout // 60)} min (fermato)",
         "aborted": "annullato",
     }[esito]
-
-
-async def _bridge_autofocus(bridge: Bridge, payload: dict) -> tuple[bool, str]:
-    """Autofocus interno del bridge (af_engine="bridge", comportamento < 0.12)."""
-    try:
-        from .focuser import _AUTOFOCUS_RUNS, _run_autofocus  # type: ignore
-        from .align import _resolve_primary_camera
-        foc = await resolve_device(bridge.state, "focuser", payload.get("focuser_device"))
-        cam = await _resolve_primary_camera(bridge, payload.get("camera_device"))
-        pos_prop = await bridge.state.get_property(foc, "ABS_FOCUS_POSITION")
-        cur = pos_prop["elements"][0].get("value", 0) if pos_prop else 0
-        run_id_af = f"af_{int(time.time() * 1000)}"
-        _AUTOFOCUS_RUNS[run_id_af] = {
-            "id": run_id_af, "focuser": foc, "camera": cam,
-            "step_size": int(payload.get("af_step_size", 50)),
-            "n_steps": int(payload.get("af_n_steps", 9)),
-            "exposure": float(payload.get("af_exposure", 2.0)),
-            "start_pos": int(cur), "samples": [],
-            "best_pos": None, "best_hfr": None,
-            "status": "running", "step_idx": 0, "error": None,
-        }
-        await _run_autofocus(bridge, run_id_af)
-        af = _AUTOFOCUS_RUNS[run_id_af]
-        if af["status"] == "done":
-            return True, f"best pos {af['best_pos']} HFR {af['best_hfr']:.2f}"
-        return False, af.get("error") or "autofocus non completato"
-    except Exception as e:
-        return False, f"errore: {e}"
 
 
 _CAPTURE_PASSTHROUGH = ("fits_dir", "placeholder_format", "placeholder_suffix",

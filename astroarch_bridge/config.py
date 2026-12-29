@@ -53,6 +53,9 @@ class Settings(BaseSettings):
                                     description="waiting (in ms) before reading the FITS.")
     image_thumbnail_dim: int = Field(default=512, ge=64, le=2048)
 
+    # --- Live stack (anteprima impilata delle pose di Ekos) ---
+    livestack_enabled: bool = Field(default=True)
+
     # --- WS ---
     ws_state_max_clients: int = Field(default=8, ge=1, le=64)
     ws_frames_max_clients: int = Field(default=4, ge=1, le=32)

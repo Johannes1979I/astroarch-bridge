@@ -231,3 +231,67 @@ async def test_run_is_refused_while_ekos_is_capturing(monkeypatch):
         await observation.run(_payload(), FakeBridge(["Ok"]))
     assert e.value.status_code == 409
     assert len(observation._RUNS) == prima      # nessuna sessione partita
+
+
+async def test_cooling_starts_with_the_goto_and_livestack_restarts(fast, monkeypatch):
+    """Sessione guidata: il sensore si raffredda già durante il GOTO e il live
+    stack dell'oggetto riparte da zero quando partono le pose."""
+    from astroarch_bridge.livestack import LIVESTACK
+    from astroarch_bridge.routes import eclipse
+    import numpy as np
+
+    async def ok(*a, **k):
+        return {"ok": True, "started": True}
+
+    stati = iter([1, 4, 7, 4, 1])
+
+    async def stato_align():
+        return next(stati, 1)
+
+    async def log_align():
+        return "Target is within acceptable range."
+
+    async def niente():
+        return None
+
+    async def cap_status():
+        return {"job_count": 1, "active_job_id": 0}
+
+    async def camera(bridge):
+        return "ToupTek ATR2600C"
+
+    monkeypatch.setattr(align, "ekos_capture_and_solve", ok)
+    monkeypatch.setattr(oe, "align_status", stato_align)
+    monkeypatch.setattr(oe, "align_last_log", log_align)
+    monkeypatch.setattr(oe, "align_solution", niente)
+    monkeypatch.setattr(capture_ekos, "ekos_run", ok)
+    monkeypatch.setattr(capture_ekos, "ekos_status", cap_status)
+    monkeypatch.setattr(capture_ekos, "_read_ekos_capture_settings", lambda _id: {"fits_dir": "/x"})
+    monkeypatch.setattr(capture_ekos, "_read_active_train_id", lambda: 1)
+    monkeypatch.setattr(eclipse, "_resolve_camera", camera)
+
+    bridge = FakeBridge(["Ok", "Busy", "Ok"])
+    base_get = bridge.state.get_property
+
+    async def get_property(dev, name):
+        if name in ("CCD_TEMPERATURE", "CCD_COOLER"):
+            return {"elements": [{"name": "x", "value": 0}]}
+        return await base_get(dev, name)
+    bridge.state.get_property = get_property
+
+    LIVESTACK.add_array(np.ones((40, 60, 3), np.float32), "IC 342", "L-Pro", 60)
+    prima = LIVESTACK.baseline
+    payload = _payload(livestack=True, jobs=[
+        {"exposureSec": 300, "count": 10, "filter": "L-Pro", "temperatureC": -10},
+        {"exposureSec": 300, "count": 10, "filter": "L-Ultimate", "temperatureC": -5}])
+    run = _start(payload, bridge)
+    await observation._run_observation(bridge, run)
+
+    assert run["status"] == "done", (run["error"], [(p["name"], p["status"], p["msg"]) for p in run["phases"]])
+    assert ("switch", "CCD_COOLER", {"COOLER_ON": True, "COOLER_OFF": False}) in bridge.indi.sent
+    assert ("number", "CCD_TEMPERATURE", {"CCD_TEMPERATURE_VALUE": -10.0}) in bridge.indi.sent
+    assert "-10" in run["cooling"]
+    # il raffreddamento parte prima del GOTO
+    nomi = [s[1] for s in bridge.indi.sent]
+    assert nomi.index("CCD_TEMPERATURE") < nomi.index("EQUATORIAL_EOD_COORD")
+    assert ("IC 342", "L-Pro") not in LIVESTACK.stacks and LIVESTACK.baseline >= prima
