@@ -257,6 +257,6 @@ def create_app() -> FastAPI:
 
     # Optional web UI, mounted last so that /api, /ws and /healthz keep
     # winning over the catch-all.
-    mount_web_ui(app, settings.web_dir)
+    mount_web_ui(app, settings.web_dir, settings.web_seed_file, settings.resolve_token)
 
     return app

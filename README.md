@@ -350,6 +350,31 @@ a token when it fetches its own first page. Whatever `ASTROARCH_WEB_DIR`
 points at is readable by anyone who can reach port 8765. Point it at a
 UI build and at nothing else.
 
+### Pre-loading your bridges into the web UI (optional, v0.13.3)
+
+The app saves its bridges in the browser's localStorage, which is
+per-address: the UI served by one Pi does not know your other Pi, and a new
+browser knows none. If you want every browser that opens `/ui/` to find
+your bridges ready, create `~/.config/astroarch-bridge/web_seed.json` (or
+point `ASTROARCH_WEB_SEED_FILE` elsewhere) **on the Pi, never in a repo**:
+
+```json
+{"bridges": [
+   {"id": "seed_main", "name": "Main scope", "host": "100.64.0.10"},
+   {"id": "seed_second", "name": "Second scope", "host": "100.64.0.11", "port": 8765}
+ ],
+ "active": "seed_main"}
+```
+
+The bridge adds a small script to `index.html` that writes this list only
+when the browser has no bridges saved, so it never overwrites your own.
+`token` per bridge is optional: if missing, this bridge's own token is used.
+The file is read at every page load (no restart needed) and app updates
+do not remove it. No file, or an invalid one, means nothing changes.
+
+⚠️ With a seed file the token is **in the page**, readable by anyone who can
+reach port 8765. Use it only on a private network (e.g. Tailscale).
+
 ---
 
 ## Tech stack

@@ -11,6 +11,7 @@ Mistakes prevented here:
 """
 from __future__ import annotations
 
+import json
 import pathlib
 
 import pytest
@@ -23,8 +24,12 @@ from astroarch_bridge import config
 def make_client(monkeypatch, tmp_path):
     created: list[TestClient] = []
 
-    def _make(web_dir=None) -> TestClient:
+    def _make(web_dir=None, seed=None) -> TestClient:
         monkeypatch.setenv("ASTROARCH_TOKEN", "test-token")
+        seed_file = tmp_path / "web_seed.json"
+        if seed is not None:
+            seed_file.write_text(seed if isinstance(seed, str) else json.dumps(seed))
+        monkeypatch.setenv("ASTROARCH_WEB_SEED_FILE", str(seed_file))
         monkeypatch.setenv("ASTROARCH_IMAGES_DIR", str(tmp_path / "images"))
         monkeypatch.setenv("ASTROARCH_WEB_DIR",
                            str(web_dir) if web_dir else str(tmp_path / "nowhere"))
@@ -179,3 +184,56 @@ def test_a_relative_web_dir_is_refused(make_client, tmp_path, monkeypatch):
 def test_dot_dot_paths_keep_their_404(make_client, web_build):
     client = make_client(web_build)
     assert client.get("/ui/../../etc/passwd").status_code == 404
+
+
+# --- optional bridge list pre-loaded into the page (web_seed) ---------------
+
+SEED = {"bridges": [{"id": "seed_eq8", "name": "EQ8", "host": "10.0.0.1"},
+                    {"id": "seed_askar", "name": "Askar", "host": "10.0.0.2", "port": 8766, "token": "other"}],
+        "active": "seed_askar"}
+
+
+def _seed_data(html: str) -> dict:
+    i = html.index("var d=") + len("var d=")
+    return json.JSONDecoder().raw_decode(html[i:])[0]
+
+
+def test_without_seed_file_index_is_untouched(make_client, web_build):
+    r = make_client(web_build).get("/ui/")
+    assert r.text == "<!doctype html><title>Astroarch</title>"
+    assert "ASTROARCH_BRIDGE_SEED" not in r.text
+
+
+def test_seed_file_adds_the_bridges_with_own_token(make_client, web_build):
+    (web_build / "index.html").write_text("<html><head><title>A</title></head><body></body></html>")
+    c = make_client(web_build, SEED)
+    for url in ("/ui/", "/ui/index.html", "/ui/capture"):   # also the SPA fallback
+        r = c.get(url, headers={"If-None-Match": "x"})
+        assert r.status_code == 200, url
+        assert r.headers["cache-control"] == "no-store"
+        assert r.text.index("ASTROARCH_BRIDGE_SEED") < r.text.index("</head>")
+        d = _seed_data(r.text)
+        assert [(b["host"], b["port"], b["token"]) for b in d["list"]] == [
+            ("10.0.0.1", 8765, "test-token"), ("10.0.0.2", 8766, "other")]
+        assert d["active"] == "seed_askar"
+    # assets are not touched
+    assert c.get("/ui/main.dart.js").text == "console.log('app');"
+    # the file on disk is not modified
+    assert "SEED" not in (web_build / "index.html").read_text()
+
+
+def test_seed_cannot_break_out_of_the_script(make_client, web_build):
+    seed = {"bridges": [{"name": "</script><b>x", "host": "h"}]}
+    r = make_client(web_build, seed).get("/ui/")
+    assert "</script><b>" not in r.text
+    assert _seed_data(r.text)["list"][0]["name"] == "</script><b>x"
+
+
+@pytest.mark.parametrize("bad", ["{not json", {"bridges": []}, {"bridges": [{"name": "no host"}]},
+                                 {"bridges": [{"host": "h", "port": 0}]}])
+def test_invalid_seed_file_is_ignored(make_client, web_build, bad):
+    r = make_client(web_build, bad).get("/ui/")
+    assert r.status_code == 200
+    assert "ASTROARCH_BRIDGE_SEED" not in r.text
+    assert r.headers["cache-control"] == "no-cache"
+
