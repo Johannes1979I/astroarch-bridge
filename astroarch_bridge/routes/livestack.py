@@ -9,6 +9,10 @@ Il ciclo in background guarda la cartella dove Ekos salva le pose (quella
 impostata nel modulo Capture dell'optical train attivo) mentre Ekos sta
 scattando e nei 15 minuti dopo; ogni posa Light nuova finisce nello stack.
 L'impilamento gira su un thread a priorità bassa: la cattura non ne risente.
+
+Gli stack si salvano su disco ogni `livestack_save_s` (e alla chiusura) e si
+ricaricano all'avvio: vedi livestack_store.py. Chiudere l'app non c'entra
+(il live stack vive nel bridge); così regge anche il riavvio del bridge.
 """
 from __future__ import annotations
 
@@ -18,11 +22,13 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Response
 
 from ..auth import require_token
+from .. import livestack_store
 from ..livestack import LIVESTACK
 
 router = APIRouter(prefix="/api/livestack", tags=["livestack"],
@@ -42,6 +48,21 @@ def _priorita_bassa() -> None:
 
 
 _POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="livestack", initializer=_priorita_bassa)
+_DISCO: dict = {"cartella": None, "ogni_s": 600.0, "ultimo": 0.0}
+
+
+async def _salva(tutto: bool = False) -> None:
+    """Salva gli stack nello stesso thread che impila (mai a metà di una somma)."""
+    if _DISCO["cartella"] is None:
+        return
+    try:
+        n = await asyncio.get_running_loop().run_in_executor(
+            _POOL, livestack_store.salva, LIVESTACK, _DISCO["cartella"], tutto)
+        _DISCO["ultimo"] = time.time()
+        if n:
+            log.info("livestack: %d stack salvati su disco", n)
+    except Exception as e:  # noqa: BLE001
+        log.warning("livestack: salvataggio su disco fallito: %s", e)
 
 
 def nuovi_file(root: str, dopo: float, visti: set, stabile_s: float = 2.0) -> list[str]:
@@ -67,7 +88,8 @@ def nuovi_file(root: str, dopo: float, visti: set, stabile_s: float = 2.0) -> li
 async def _ciclo() -> None:
     from .capture_ekos import _read_active_train_id, _read_ekos_capture_settings, ekos_status
     visti: set[str] = set()
-    ultimo_attivo = 0.0
+    # dopo un riavvio con stack ricaricati: recupera per 15 min le pose arrivate nel frattempo
+    ultimo_attivo = time.time() if LIVESTACK.stacks else 0.0
     loop = asyncio.get_running_loop()
     while True:
         await asyncio.sleep(_POLL_S)
@@ -101,6 +123,10 @@ async def _ciclo() -> None:
                     LIVESTACK.processing = None
             if len(visti) > 5000:
                 visti.clear()
+            # azzeramento: subito su disco; pose nuove: al massimo ogni livestack_save_s
+            if LIVESTACK.dirty or (time.time() - _DISCO["ultimo"] >= _DISCO["ogni_s"] and any(
+                    s.version != s.saved_version for s in list(LIVESTACK.stacks.values()))):
+                await _salva()
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -110,9 +136,12 @@ async def _ciclo() -> None:
 _TASK: Optional[asyncio.Task] = None
 
 
-async def start(enabled: bool = True) -> None:
+async def start(enabled: bool = True, cartella: Optional[Path] = None, ogni_s: float = 600.0) -> None:
     global _TASK
     LIVESTACK.enabled = enabled
+    _DISCO.update(cartella=cartella, ogni_s=ogni_s, ultimo=time.time())
+    if cartella is not None and _TASK is None:
+        await asyncio.get_running_loop().run_in_executor(_POOL, livestack_store.carica, LIVESTACK, cartella)
     if _TASK is None:
         _TASK = asyncio.create_task(_ciclo(), name="livestack")
 
@@ -120,6 +149,7 @@ async def start(enabled: bool = True) -> None:
 async def stop() -> None:
     global _TASK
     if _TASK is not None:
+        await _salva()
         _TASK.cancel()
         try:
             await _TASK
@@ -152,6 +182,7 @@ async def image(target: Optional[str] = None, filter: Optional[str] = None,  # n
 @router.post("/reset")
 async def reset(payload: dict = Body(default={})) -> dict:
     LIVESTACK.reset((payload or {}).get("target"))
+    await _salva()                  # anche su disco: dopo un riavvio non deve ricomparire
     return {"ok": True, "baseline": LIVESTACK.baseline}
 
 
