@@ -25,6 +25,7 @@ import itertools
 import json
 import logging
 import time
+from collections import deque
 from typing import Any, Callable
 
 log = logging.getLogger(__name__)
@@ -73,6 +74,7 @@ class Phd2Client:
         self._writer: asyncio.StreamWriter | None = None
         self._task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
+        self._riprova = asyncio.Event()
         self._state = Phd2State.DISCONNECTED
         self._writer_lock = asyncio.Lock()
 
@@ -82,7 +84,6 @@ class Phd2Client:
         # Buffer a finestra mobile per calcolare la RMS dai campioni GuideStep.
         # PHD2 NON emette un evento con la RMS: la GUI la calcola dai GuideStep.
         # Replichiamo qui (≈ default PHD2: ultimi ~50 campioni).
-        from collections import deque
         self._rms_window = 50
         self._hist_ra: deque = deque(maxlen=self._rms_window)
         self._hist_dec: deque = deque(maxlen=self._rms_window)
@@ -103,7 +104,22 @@ class Phd2Client:
             "version": None,
             "pixel_scale": None,
             "exposure": None,
+            # Unità di ra_raw/dec_raw/rms_*/peak_*: PHD2 manda PIXEL; con la
+            # scala nota il bridge li converte in arcosecondi.
+            "units": "px",
+            "hfd": None,
+            "calibration": None,        # {"dir","step","dist"} mentre calibra
+            "calibration_error": None,
+            "cal_seq": 0,               # quante calibrazioni riuscite
+            "settle": None,             # {"distance","time","settle_time"}
+            "settle_seq": 0,            # quanti SettleDone arrivati
+            "settle_ok": None,
+            "settle_error": None,
+            "alert": None,              # {"msg","type","ts"} ultimo avviso
+            "job": None,                # avvio/calibrazione in corso (guide_phd2.py)
         }
+        # Ultimi passi di guida, per il grafico di chi apre l'app adesso
+        self.history: deque = deque(maxlen=300)
 
     # --- Lifecycle ----------------------------------------------------------
 
@@ -130,6 +146,11 @@ class Phd2Client:
         self._fail_all_pending(ConnectionError("phd2 stopped"))
         self._set_state(Phd2State.DISCONNECTED)
 
+    def riprova(self) -> None:
+        """Ritenta subito il collegamento: PHD2 è appena stato avviato e
+        l'attesa fra un tentativo e l'altro può essere arrivata a 60 s."""
+        self._riprova.set()
+
     # --- Loop ---------------------------------------------------------------
 
     async def _run(self) -> None:
@@ -137,7 +158,8 @@ class Phd2Client:
         while not self._stop_event.is_set():
             try:
                 self._set_state(Phd2State.CONNECTING)
-                self._reader, self._writer = await asyncio.open_connection(self._host, self._port)
+                self._reader, self._writer = await asyncio.open_connection(
+                    self._host, self._port, limit=1 << 20)
                 self._set_state(Phd2State.CONNECTED)
                 backoff = self._reconnect_min
                 # PHD2 manda un Version evento iniziale; richiediamo anche app_state e pixel_scale
@@ -155,10 +177,16 @@ class Phd2Client:
                 self._reader = None
                 self._writer = None
                 self._fail_all_pending(ConnectionError("phd2 disconnected"))
+                # PHD2 chiuso: niente stati vecchi ("Guiding") in memoria
+                self.live.update(app_state=Phd2AppState.STOPPED, star_lost=False,
+                                 settling=False, settle=None, calibration=None)
             if self._stop_event.is_set():
                 break
             self._set_state(Phd2State.RECONNECT)
-            await asyncio.sleep(backoff)
+            self._riprova.clear()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._riprova.wait(), backoff)
+                backoff = self._reconnect_min
             backoff = min(self._reconnect_max, backoff * 2)
 
     async def _read_loop(self) -> None:
@@ -180,7 +208,16 @@ class Phd2Client:
     def _dispatch(self, msg: dict) -> None:
         # JSON-RPC response (ha jsonrpc/id)
         if "jsonrpc" in msg and "id" in msg:
-            fut = self._pending.pop(msg["id"], None)
+            rid = msg["id"]
+            if rid is None and "error" in msg:
+                # PHD2 risponde con id null alle richieste che non sa leggere
+                # ("invalid request"): senza questo la chiamata restava appesa
+                # fino al timeout, con un errore vuoto. Le richieste di questo
+                # client si servono in ordine: è la più vecchia in attesa.
+                log.warning("PHD2 rifiuta una richiesta: %s", msg["error"])
+                vivi = sorted(k for k, f in self._pending.items() if not f.done())
+                rid = vivi[0] if vivi else None
+            fut = self._pending.pop(rid, None)
             if fut and not fut.done():
                 if "error" in msg:
                     fut.set_exception(Phd2RpcError(msg["error"]))
@@ -209,15 +246,28 @@ class Phd2Client:
             self.live["snr"] = msg.get("SNR")
             self.live["star_lost"] = False
             # IMPORTANTE: PHD2 manda RADistanceRaw / DECDistanceRaw in
-            # arcsec signed AD OGNI frame. Questi sono i campioni che il
+            # PIXEL, con segno, AD OGNI frame. Questi sono i campioni che il
             # GRAFICO di PHD2 plotta sull'asse Y (linea blu = RA, rossa
             # = DEC). Senza salvarli qui, lo storico nell'app non avrebbe
             # mai dati per frame e il grafico di inseguimento resterebbe
             # vuoto (era il bug pre-v0.2.26).
             _ra = msg.get("RADistanceRaw")
             _dec = msg.get("DECDistanceRaw")
+            # PHD2 li manda in PIXEL: in arcosecondi solo se la scala è nota
+            # (prima si mostravano i pixel con il simbolo ″).
+            _scala = self.live.get("pixel_scale")
+            if isinstance(_scala, (int, float)) and _scala > 0:
+                _ra = _ra * _scala if _ra is not None else None
+                _dec = _dec * _scala if _dec is not None else None
+                self.live["units"] = "arcsec"
+            else:
+                self.live["units"] = "px"
             self.live["ra_raw"] = _ra
             self.live["dec_raw"] = _dec
+            self.live["hfd"] = msg.get("HFD")
+            self.history.append({
+                "t": time.time(), "frame": msg.get("Frame"), "ra": _ra, "dec": _dec,
+                "snr": msg.get("SNR"), "lost": False})
             # Anche durata pulse e star mass per diagnostica avanzata
             self.live["ra_duration"] = msg.get("RADuration")
             self.live["dec_duration"] = msg.get("DECDuration")
@@ -253,10 +303,42 @@ class Phd2Client:
         elif name == "StarLost":
             self.live["star_lost"] = True
             self.live["snr"] = msg.get("SNR")
+            self.live["frame"] = msg.get("Frame")
+            if self.live["app_state"] == Phd2AppState.GUIDING:   # non in calibrazione
+                self.history.append({"t": time.time(), "frame": msg.get("Frame"),
+                                     "ra": None, "dec": None,
+                                     "snr": msg.get("SNR"), "lost": True})
         elif name == "CalibrationComplete":
             self.live["calibrated"] = True
+            self.live["calibration"] = None
+            self.live["cal_seq"] += 1
+        elif name == "Calibrating":
+            self.live["app_state"] = Phd2AppState.CALIBRATING
+            self.live["star_lost"] = False      # un passo fatto = stella vista
+            self.live["calibration"] = {"dir": msg.get("dir"), "step": msg.get("step"),
+                                        "dist": msg.get("dist"), "state": msg.get("State")}
+        elif name == "CalibrationFailed":
+            self.live["calibration"] = None
+            self.live["calibration_error"] = msg.get("Reason") or "motivo non indicato"
+        elif name == "StartGuiding":
+            self.live["app_state"] = Phd2AppState.GUIDING
+            self.live["star_lost"] = False
+            # guida nuova: la RMS non deve trascinarsi quella di prima
+            self._hist_ra.clear()
+            self._hist_dec.clear()
+        elif name == "StarSelected":
+            self.live["star_lost"] = False
+        elif name == "Alert":
+            self.live["alert"] = {"msg": msg.get("Msg"), "type": msg.get("Type"),
+                                  "ts": time.time()}
+        elif name == "ConfigurationChange":
+            # posa, profilo o focale cambiati: la scala può essere diversa
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().create_task(self._post_connect_probe())
         elif name == "StartCalibration":
             self.live["calibrated"] = False
+            self.live["calibration_error"] = None
+            self.live["calibration"] = {"dir": None, "step": 0, "dist": 0, "state": None}
             self.live["app_state"] = Phd2AppState.CALIBRATING
             # Nuova sessione: azzera lo storico per la RMS
             self._hist_ra.clear()
@@ -265,15 +347,20 @@ class Phd2Client:
                 self.live[k] = None
         elif name == "Settling":
             self.live["settling"] = True
+            self.live["settle"] = {"distance": msg.get("Distance"), "time": msg.get("Time"),
+                                   "settle_time": msg.get("SettleTime")}
         elif name == "SettleDone":
             self.live["settling"] = False
+            self.live["settle"] = None
+            self.live["settle_ok"] = msg.get("Status", 0) == 0
+            self.live["settle_error"] = msg.get("Error")
+            self.live["settle_seq"] += 1
         elif name == "LoopingExposures":
             self.live["app_state"] = Phd2AppState.LOOPING
-            self.live["exposure"] = msg.get("Frame")
-        elif name == "LoopingExposuresStopped":
-            self.live["app_state"] = Phd2AppState.STOPPED
-        elif name == "GuidingStopped":
-            self.live["app_state"] = Phd2AppState.STOPPED
+            self.live["frame"] = msg.get("Frame")
+        elif name in ("LoopingExposuresStopped", "GuidingStopped"):
+            self.live.update(app_state=Phd2AppState.STOPPED, star_lost=False,
+                             settling=False, settle=None, calibration=None)
         elif name == "Paused":
             self.live["app_state"] = Phd2AppState.PAUSED
         elif name == "Resumed":
@@ -290,6 +377,14 @@ class Phd2Client:
             self.live["app_state"] = st
         except Exception:
             pass
+        try:
+            self.live["calibrated"] = bool(await self.call("get_calibrated"))
+        except Exception:
+            pass
+        # I valori appena letti vanno mandati all'app: finché PHD2 è fermo non
+        # arrivano altri eventi a farlo.
+        with contextlib.suppress(Exception):
+            self._on_event({"Event": "BridgeProbe"})
 
     # --- State / pending ---------------------------------------------------
 
@@ -317,6 +412,10 @@ class Phd2Client:
         rid = next(self._next_id)
         req: dict[str, Any] = {"method": method, "id": rid}
         if params is not None:
+            # JSON-RPC (e PHD2) vuole params lista o oggetto: un valore
+            # singolo va in lista, altrimenti PHD2 risponde "invalid request"
+            if not isinstance(params, (list, dict)):
+                params = [params]
             req["params"] = params
         line = (json.dumps(req) + "\n").encode("utf-8")
         loop = asyncio.get_running_loop()
@@ -356,8 +455,10 @@ class Phd2Client:
     async def loop(self) -> Any:
         return await self.call("loop")
 
-    async def clear_calibration(self, which: str = "Both") -> Any:
-        return await self.call("clear_calibration", which)
+    async def clear_calibration(self, which: str = "both", timeout: float = 10.0) -> Any:
+        # PHD2 accetta solo "mount", "ao" o "both" (minuscolo) in {"which": ...}
+        return await self.call("clear_calibration", {"which": str(which).lower()},
+                               timeout=timeout)
 
     async def get_app_state(self) -> str:
         s = await self.call("get_app_state")

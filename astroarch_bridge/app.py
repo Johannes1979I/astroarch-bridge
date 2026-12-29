@@ -32,7 +32,7 @@ from .phd2.client import Phd2Client
 from .notify.listener import UdpNotifyListener
 from .routes import (
     align, camera, capture_ekos, eclipse, files, filter_wheel, focuser,
-    focuser_ekos, guide, indi_panel, livestack, mount, notify, observation, observatory,
+    focuser_ekos, guide, guide_phd2, indi_panel, livestack, mount, notify, observation, observatory,
     planner, scheduler, setup, skymap, system, weather_watcher,
 )
 from .state import StateManager
@@ -240,7 +240,7 @@ def create_app() -> FastAPI:
     # REST routers
     for r in (system.router, indi_panel.router, mount.router, camera.router,
               focuser.router, focuser_ekos.router,
-              filter_wheel.router, guide.router, notify.router,
+              filter_wheel.router, guide.router, guide_phd2.router, notify.router,
               observatory.router, files.router, align.router,
               scheduler.router, setup.router, capture_ekos.router,
               observation.router, skymap.router, eclipse.router,
