@@ -195,6 +195,26 @@ extra configuration.
 Tempi massimi regolabili: `slew_timeout` (300 s), `align_timeout` (600 s),
 `af_timeout` (900 s).
 
+### Sessione guidata: oggetti di stanotte e live stack (v0.13)
+
+- `GET /api/planner/tonight` (`min_alt` 30°, `limit` 15): finestra di buio,
+  Luna e i migliori oggetti per categoria (galassie, nebulose, planetarie,
+  ammassi, resti di supernova). Per ognuno: ore sopra `min_alt`, altezza
+  massima, ora migliore, distanza dalla Luna, quanto riempie il campo del
+  sensore, curva di altezza e parametri consigliati (filtro della ruota, posa,
+  numero di pose, gain/offset attuali, temperatura se la camera è raffreddata).
+  Il catalogo è quello di KStars sul Pi (OpenNGC + Sharpless); posizione e
+  ottica vengono da INDI/Ekos e restano in cache, così il piano si prepara
+  anche a Ekos spento. Sola lettura.
+- **Live stack** (`/api/livestack/status|image|reset|enable`): ogni posa Light
+  che Ekos salva viene ridotta, registrata sulla prima (correlazione di fase,
+  anche dopo il flip al meridiano), scartata se nuvolosa e mediata. Uno stack
+  per oggetto e filtro; l'immagine è un JPEG con stretch automatico. Gira a
+  priorità bassa e non tocca i FITS originali.
+- `observation/run` accetta `livestack: true` (stack da zero all'avvio delle
+  pose) e, se i job hanno `temperatureC`, accende il raffreddamento già
+  durante il GOTO (`cool_early`, attivo di default).
+
 ## API surface
 
 REST endpoints (under `/api/`):
@@ -217,6 +237,8 @@ capture/   ekos_alive, ekos_run, ekos_status, ekos_abort,
            ekos_clear, ekos_user_settings, preview_esq
 notify/    push, recent   (offline alerts from external tools)
 observation/  run, status, abort   (full pre-flight orchestrator)
+planner/   tonight   (recommended targets for the night, by category)
+livestack/ status, image, reset, enable   (live stack of Ekos lights)
 files/     recent, preview, delete, disk_usage
 indi/      devices/{dev}/properties, refresh, connect, disconnect
 observatory/  status, weather_online, dome/shutter, dust_cap, flat_panel
