@@ -220,6 +220,15 @@ Tempi massimi regolabili: `slew_timeout` (300 s), `align_timeout` (600 s),
   oggetti fotografabili subito; `above_from` è l'ora in cui superano
   `min_alt` col buio. Se INDI non ha mai dato la posizione, il piano usa
   quella scelta in KStars (`kstarsrc`, `[Location]`).
+- **Reggono il riavvio del bridge** (v0.14.0): il live stack si salva in
+  `~/.cache/astroarch-bridge/livestack/` (media float16 + pose per pixel, ogni
+  `ASTROARCH_LIVESTACK_SAVE_S` = 600 s e alla chiusura) e si ricarica
+  all'avvio; le pose salvate da Ekos mentre il bridge era spento vengono
+  impilate appena riparte. Le ultime 10 sessioni di `observation/run` stanno in
+  `~/.cache/astroarch-bridge/observation_runs.json`: dopo un riavvio una
+  sessione rimasta a metà risulta `failed` con `interrupted: true` e il motivo.
+  `GET /api/observation/last` dà la sessione più recente (da qualunque
+  client: app, visore), così l'app la ritrova anche se è stata chiusa.
 - Ogni oggetto del piano ha la sua **costellazione** (`constellation`:
   sigla IAU e nome italiano, confini IAU via astropy) (v0.13.2).
 

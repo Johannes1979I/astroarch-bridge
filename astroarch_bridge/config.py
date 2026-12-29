@@ -55,6 +55,11 @@ class Settings(BaseSettings):
 
     # --- Live stack (anteprima impilata delle pose di Ekos) ---
     livestack_enabled: bool = Field(default=True)
+    # live stack salvato su disco (regge il riavvio del bridge): cartella e intervallo
+    livestack_dir: Path = Field(default=Path.home() / ".cache" / "astroarch-bridge" / "livestack")
+    livestack_save_s: float = Field(default=600.0)
+    # sessioni di observation/run salvate su disco (reggono il riavvio del bridge)
+    observation_runs_file: Path = Field(default=Path.home() / ".cache" / "astroarch-bridge" / "observation_runs.json")
 
     # --- WS ---
     ws_state_max_clients: int = Field(default=8, ge=1, le=64)

@@ -24,6 +24,7 @@ from ..auth import require_token
 from ..deps import Bridge, get_bridge
 from ._roles import resolve_device
 from . import _observation_ekos as oe
+from .. import run_store
 
 router = APIRouter(prefix="/api/observation", tags=["observation"],
                    dependencies=[Depends(require_token)])
@@ -90,7 +91,7 @@ def _end_phase(run: dict, name: str, ok: bool, msg: str = "", skipped: bool = Fa
 
 @router.get("/{run_id}")
 async def get_run(run_id: str) -> dict:
-    run = _RUNS.get(run_id)
+    run = _RUNS.get(run_id) if run_id != "last" else run_store.ultima(_RUNS)   # /last = la più recente
     if not run:
         raise HTTPException(status_code=404, detail="run not found")
     return run

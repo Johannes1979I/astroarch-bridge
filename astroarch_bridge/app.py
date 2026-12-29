@@ -22,7 +22,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.websockets import WebSocket
 
-from . import __version__
+from . import __version__, run_store
 from .config import get_settings
 from .deps import Bridge
 from .images.watcher import FitsWatcher
@@ -189,12 +189,14 @@ def create_app() -> FastAPI:
             await notify_listener.start()
         if settings.weather_online_enabled:
             await weather.start()
-        await livestack.start(settings.livestack_enabled)
+        await livestack.start(settings.livestack_enabled, settings.livestack_dir, settings.livestack_save_s)
+        await run_store.start(observation._RUNS, settings.observation_runs_file)
         try:
             yield
         finally:
             log.info("astroarch-bridge shutting down")
             await livestack.stop()
+            await run_store.stop(observation._RUNS, settings.observation_runs_file)
             await weather.stop()
             await dither_guard.stop()
             await kstars_watch.stop()

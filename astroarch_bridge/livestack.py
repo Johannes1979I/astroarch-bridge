@@ -55,6 +55,8 @@ class Stack:
     last_shift: tuple = (0, 0, False)
     version: int = 0
     jpeg: dict = field(default_factory=dict)   # max_dim -> (version, bytes)
+    saved_version: int = -1                    # livestack_store: già su disco?
+    saved_name: str = ""
 
     def info(self) -> dict:
         h, w = (self.somma.shape[:2] if self.somma is not None else (0, 0))
@@ -140,6 +142,8 @@ class LiveStack:
         self.stacks: dict[tuple[str, str], Stack] = {}
         self.current: Optional[tuple[str, str]] = None
         self.baseline = time.time()            # si impilano solo pose salvate dopo questo istante
+        self.ultimo_mtime = 0.0                # data dell'ultima posa letta (per riprendere dopo un riavvio)
+        self.dirty = False                     # azzerato dopo l'ultimo salvataggio su disco
         self.last_error: Optional[str] = None
         self.processing: Optional[str] = None
         self._lock = threading.Lock()
@@ -154,6 +158,8 @@ class LiveStack:
                 self.stacks.clear()
             self.current = None
             self.baseline = time.time()
+            self.ultimo_mtime = 0.0
+            self.dirty = True
             self.last_error = None
 
     def status(self) -> dict:
@@ -166,6 +172,10 @@ class LiveStack:
 
     # --- impilamento (in un thread: CPU)
     def add_file(self, path: str) -> dict:
+        try:
+            self.ultimo_mtime = max(self.ultimo_mtime, os.path.getmtime(path))
+        except OSError:
+            pass
         raw, header = _read_fits(Path(path))
         tipo = str(header.get("IMAGETYP") or header.get("FRAME") or "Light").lower()
         if "light" not in tipo:
