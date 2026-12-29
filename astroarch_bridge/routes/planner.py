@@ -28,6 +28,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from ..auth import require_token
 from ..deps import Bridge, get_bridge
 from ..sky import catalog, ephem
+from ..sky.costellazioni import costellazioni
 
 router = APIRouter(prefix="/api/planner", tags=["planner"],
                    dependencies=[Depends(require_token)])
@@ -250,6 +251,9 @@ def calcola(ogg: list[dict], lat: float, lon: float, rig: dict, now: float,
             d["altitude_curve"] = [[float(t), round(float(v), 1)] for t, v in zip(tutta, curve[i])]
             lista.append(d)
         categorie.append({"key": k, "label": etichetta, "objects": lista})
+    tutti = [d for c in categorie for d in c["objects"]]
+    for d, cost in zip(tutti, costellazioni([d["ra_deg"] for d in tutti], [d["dec_deg"] for d in tutti])):
+        d["constellation"] = cost
     return {
         "night": {**win, "in_progress": in_corso},
         "moon": {"illumination": round(illum, 2), "up_fraction": round(luna_su, 2),
