@@ -88,6 +88,9 @@ class Settings(BaseSettings):
     # Serving it from the bridge puts it on the same origin as the API,
     # which avoids CORS and the browser's mixed-content block.
     web_dir: Path = Field(default=Path("/usr/share/astroarch-bridge/web"))
+    # Optional local list of bridges pre-loaded into the web UI (web_seed.py).
+    # No file = nothing changes. NEVER commit this file: it may hold tokens.
+    web_seed_file: Path = Field(default=Path.home() / ".config" / "astroarch-bridge" / "web_seed.json")
 
     # --- Misc ---
     cors_origins: list[str] = Field(default_factory=lambda: ["*"])

@@ -37,10 +37,13 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path, PurePosixPath
+from typing import Callable, Optional
 
 from fastapi import FastAPI
 from starlette.exceptions import HTTPException
 from starlette.responses import RedirectResponse, Response
+
+from . import web_seed
 from starlette.staticfiles import StaticFiles
 from starlette.types import Receive, Scope, Send
 
@@ -57,7 +60,13 @@ class SpaStaticFiles(StaticFiles):
     request must still receive index.html, which then routes client-side.
 
     The fallback is not indiscriminate: see `_looks_like_route`.
+
+    With a seed file (see `web_seed`), index.html gets the bridge list added
+    and is sent with `no-store`, so no stale copy without it is reused.
     """
+
+    seed_file: Optional[Path] = None
+    token_fn: Callable[[], str] = staticmethod(lambda: "")
 
     async def get_response(self, path: str, scope: Scope) -> Response:
         served_index = _is_index(path)
@@ -79,6 +88,11 @@ class SpaStaticFiles(StaticFiles):
         # holding the old copy would load assets that no longer exist, and
         # in the field they have no way of telling why.
         if served_index and response.status_code in (200, 304):
+            block = web_seed.seed_script(self.seed_file, self.token_fn)
+            if block is not None:
+                html = (Path(self.directory) / "index.html").read_text(encoding="utf-8")
+                return Response(web_seed.inject(html, block), media_type="text/html",
+                                headers={"Cache-Control": "no-store"})
             response.headers["Cache-Control"] = "no-cache"
         return response
 
@@ -124,7 +138,8 @@ def _looks_like_route(path: str) -> bool:
     return "." not in PurePosixPath(path).name
 
 
-def mount_web_ui(app: FastAPI, web_dir: Path) -> bool:
+def mount_web_ui(app: FastAPI, web_dir: Path, seed_file: Optional[Path] = None,
+                 token_fn: Optional[Callable[[], str]] = None) -> bool:
     """Mount the UI under `/ui` if the folder holds a valid build.
 
     Must be called AFTER `include_router`, so the API routes are matched
@@ -148,9 +163,11 @@ def mount_web_ui(app: FastAPI, web_dir: Path) -> bool:
         log.warning("web UI not mounted: cannot read %s: %s", path, e)
         return False
 
-    app.mount(MOUNT_PATH,
-              HttpOnly(SpaStaticFiles(directory=str(path), html=True)),
-              name="webui")
+    static = SpaStaticFiles(directory=str(path), html=True)
+    static.seed_file = seed_file
+    if token_fn is not None:
+        static.token_fn = token_fn
+    app.mount(MOUNT_PATH, HttpOnly(static), name="webui")
 
     @app.get("/", include_in_schema=False)
     async def _web_ui_root() -> RedirectResponse:
