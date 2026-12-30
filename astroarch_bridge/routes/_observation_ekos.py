@@ -313,3 +313,22 @@ async def attendi_partenza(run: dict, start_at: float) -> bool:
             return True
         await asyncio.sleep(min(2.0, resto))   # l'annullo si sente subito
 
+
+async def in_park(bridge, mount: str) -> bool:
+    prop = await bridge.state.get_property(mount, "TELESCOPE_PARK") or {}
+    return any(e.get("name") == "PARK" and e.get("value")
+               for e in prop.get("elements", []))
+
+
+async def togli_park(bridge, mount: str, annullata, timeout: float = 30.0) -> bool:
+    """Toglie il park e aspetta che il driver lo confermi: un GOTO mandato
+    prima della conferma verrebbe rifiutato in silenzio."""
+    await bridge.indi.send_switch(mount, "TELESCOPE_PARK",
+                                  {"PARK": False, "UNPARK": True})
+    fine = time.monotonic() + timeout
+    while not annullata() and time.monotonic() < fine:
+        prop = await bridge.state.get_property(mount, "TELESCOPE_PARK") or {}
+        if prop.get("state") != "Busy" and not await in_park(bridge, mount):
+            return True
+        await asyncio.sleep(0.5)
+    return False
