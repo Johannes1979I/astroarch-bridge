@@ -229,6 +229,10 @@ Tempi massimi regolabili: `slew_timeout` (300 s), `align_timeout` (600 s),
   sessione rimasta a metà risulta `failed` con `interrupted: true` e il motivo.
   `GET /api/observation/last` dà la sessione più recente (da qualunque
   client: app, visore), così l'app la ritrova anche se è stata chiusa.
+- **Montatura in park** (v0.14.2): `observation/run` toglie il park da sola,
+  aspetta la conferma del driver e solo dopo manda il GOTO. Il tetto **non**
+  viene controllato: va aperto prima dell'avvio (o della partenza programmata).
+  Con `auto_unpark: false` la sessione si ferma come prima.
 - **Calibrazione PHD2 e sessioni da chiudere** (v0.14.1): la fase
   `guide_calibrate` cancellava la calibrazione con un parametro che PHD2
   rifiuta (`"Both"` invece di `{"which": "both"}`), così la calibrazione non

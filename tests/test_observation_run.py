@@ -156,10 +156,58 @@ async def test_full_run_uses_ekos_align_and_ekos_run(fast, monkeypatch):
 async def test_parked_mount_stops_before_goto(fast):
     bridge = FakeBridge(["Ok"])
     bridge.state.parked = True
-    run = _start(_payload(), bridge)
+    run = _start({**_payload(), "auto_unpark": False}, bridge)
     await observation._run_observation(bridge, run)
     assert run["status"] == "failed"
     assert not bridge.indi.sent
+
+
+async def test_parked_mount_is_unparked_before_goto(fast):
+    """Il GOTO parte solo dopo che il driver ha confermato l'uscita dal park."""
+    bridge = FakeBridge(["Ok", "Busy", "Ok"])
+    bridge.state.parked = True
+    letture = []
+    leggi = bridge.state.get_property
+
+    async def get_property(dev, name):
+        if name == "TELESCOPE_PARK" and bridge.indi.sent:
+            letture.append(1)
+            if len(letture) == 4:
+                bridge.state.parked = False
+        return await leggi(dev, name)
+    bridge.state.get_property = get_property
+    run = _start({**_payload(), "do_plate_solve": False}, bridge)
+    await observation._run_observation(bridge, run)
+    nomi = [s[1] for s in bridge.indi.sent]
+    assert nomi[:3] == ["TELESCOPE_PARK", "ON_COORD_SET", "EQUATORIAL_EOD_COORD"]
+    assert bridge.indi.sent[0][2] == {"PARK": False, "UNPARK": True}
+    assert len(letture) >= 4
+    slew = next(p for p in run["phases"] if p["name"] == "slew")
+    assert "park tolto" in slew["msg"]
+
+
+async def test_unpark_refused_stops_without_goto(fast):
+    bridge = FakeBridge(["Ok"])
+    bridge.state.parked = True
+    run = _start(_payload(), bridge)
+    await observation._run_observation(bridge, run)
+    assert run["status"] == "failed" and run["error"] == "unpark failed"
+    assert [s[1] for s in bridge.indi.sent] == ["TELESCOPE_PARK"]
+
+
+async def test_abort_during_unpark_sends_no_goto(fast):
+    bridge = FakeBridge(["Ok"])
+    bridge.state.parked = True
+    run = _start(_payload(), bridge)
+    invia = bridge.indi.send_switch
+
+    async def send_switch(*a):
+        await invia(*a)
+        run["status"] = "aborting"
+    bridge.indi.send_switch = send_switch
+    await observation._run_observation(bridge, run)
+    assert run["status"] == "aborted"
+    assert [s[1] for s in bridge.indi.sent] == ["TELESCOPE_PARK"]
 
 
 async def test_failed_align_stops_the_session(fast, monkeypatch):

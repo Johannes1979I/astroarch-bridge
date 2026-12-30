@@ -149,6 +149,8 @@ async def run(payload: dict = Body(...), bridge: Bridge = Depends(get_bridge)) -
         sessione aspetta nella fase wait_start; il controllo "Ekos sta già
         scattando" si fa all'orario di partenza
       livestack: bool default false - live stack azzerato all'avvio delle pose
+      auto_unpark: bool default true - toglie il park alla montatura prima del
+        GOTO (il tetto non viene controllato)
       cool_early: bool default true - se i job hanno temperatureC il sensore
         comincia a raffreddarsi già durante il GOTO
     """
@@ -225,12 +227,22 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
         _start_phase(run, "slew")
         try:
             mount = await resolve_device(bridge.state, "mount", payload.get("mount_device"))
-            park = await bridge.state.get_property(mount, "TELESCOPE_PARK")
-            if park and any(e.get("name") == "PARK" and e.get("value")
-                            for e in park.get("elements", [])):
-                _end_phase(run, "slew", False,
-                           "montatura parcheggiata: togli il park prima di avviare")
-                run["status"] = "failed"; run["error"] = "mount parked"; return
+            # Montatura in park: la si sblocca da soli (auto_unpark=false per
+            # fermarsi). Il tetto NON viene controllato: spetta a chi avvia.
+            sbloccata = ""
+            if await oe.in_park(bridge, mount):
+                if not payload.get("auto_unpark", True):
+                    _end_phase(run, "slew", False,
+                               "montatura parcheggiata: togli il park prima di avviare")
+                    run["status"] = "failed"; run["error"] = "mount parked"; return
+                ok = await oe.togli_park(bridge, mount,
+                                         lambda: run["status"] == "aborting")
+                if _aborted(run): return
+                if not ok:
+                    _end_phase(run, "slew", False, "la montatura non esce dal park: "
+                               "sbloccala da Ekos e riprova")
+                    run["status"] = "failed"; run["error"] = "unpark failed"; return
+                sbloccata = "park tolto, "
             # il sensore si raffredda mentre la montatura punta e centra
             if payload.get("cool_early", True) and payload.get("jobs"):
                 run["cooling"] = await oe.raffredda_subito(bridge, payload["jobs"])
@@ -246,7 +258,7 @@ async def _run_observation(bridge: Bridge, run: dict) -> None:
                                           {"SLEW": False, "TRACK": True, "SYNC": False})
             await bridge.indi.send_number(mount, "EQUATORIAL_EOD_COORD",
                                           {"RA": run["ra_hours"], "DEC": run["dec_deg"]})
-            _end_phase(run, "slew", True, f"comando slew inviato a {mount}{nota}")
+            _end_phase(run, "slew", True, f"{sbloccata}comando slew inviato a {mount}{nota}")
         except Exception as e:
             _end_phase(run, "slew", False, str(e))
             run["status"] = "failed"; run["error"] = "slew failed"; return
